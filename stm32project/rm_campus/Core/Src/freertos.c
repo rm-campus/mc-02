@@ -27,6 +27,10 @@
 /* USER CODE BEGIN Includes */
 #include "campus_app.h"
 #include "servo_app.h"
+#if ROBOT_FACTORY_GROUPS
+#include "robot_factory_groups.h"
+#include "robot_group_uart.h"
+#endif
 #include "robot_control_config.h"
 #include "usb_app.h"
 #include "imu_app.h"
@@ -173,7 +177,7 @@ void MX_FREERTOS_Init(void) {
   StatusTaskHandle = osThreadNew(StartStatusTask, NULL, &StatusTask_attributes);
   if (!RcTaskHandle || !ChassisTaskHandle || !ServoBusTaskHandle || !MonitorTaskHandle || !StatusTaskHandle)
     Error_Handler();
-#if ROBOT_SERVO_TELEMETRY_ENABLE
+#if ROBOT_SERVO_TELEMETRY_ENABLE || SERVO_RX_TRACE_ENABLE
   UsbTaskHandle = osThreadNew(StartUsbTask, NULL, &UsbTask_attributes);
   if (UsbTaskHandle == NULL) Error_Handler();
 #endif
@@ -309,7 +313,17 @@ Campus_ChassisTask(argument);
 void StartServoBusTask(void *argument)
 {
   /* USER CODE BEGIN StartServoBusTask */
+#if ROBOT_FACTORY_GROUPS
+  (void)argument;
+  RobotFactoryGroups_Reset();
+  RobotGroupUart_Init();
+  for (;;) {
+    RobotFactoryGroups_Process(HAL_GetTick(), RobotGroupUart_Commit);
+    osDelay(1U);
+  }
+#else
   Campus_ServoTask(argument);
+#endif
   /* USER CODE END StartServoBusTask */
 }
 

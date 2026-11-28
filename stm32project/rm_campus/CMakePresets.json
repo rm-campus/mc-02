@@ -34,6 +34,13 @@
             }
         },
         {
+            "name": "RobotControlFactoryGroups",
+            "inherits": "RobotControl",
+            "cacheVariables": {
+                "ROBOT_FACTORY_GROUPS": "ON"
+            }
+        },
+        {
             "name": "RobotControlTelemetry",
             "inherits": "RobotControl",
             "cacheVariables": {
@@ -75,6 +82,10 @@
         {
             "name": "RobotControl",
             "configurePreset": "RobotControl"
+        },
+        {
+            "name": "RobotControlFactoryGroups",
+            "configurePreset": "RobotControlFactoryGroups"
         },
         {
             "name": "RobotControlTelemetry",

@@ -4,6 +4,7 @@
 #include "robot_control_config.h"
 #if ROBOT_CONTROL_ENABLE
 #include "robot_control.h"
+bool Mecanum_RobotModeEnabled(RobotMode mode);
 void Mecanum_RobotTargets(const RobotControlState *state, float max_speed, float target_by_id[4]);
 #endif
 

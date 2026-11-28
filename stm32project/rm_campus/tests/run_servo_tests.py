@@ -5,17 +5,52 @@ import argparse, subprocess, tempfile, shutil
 UART = r'''
 #pragma once
 #include <stdint.h>
-typedef struct { int id; } UART_HandleTypeDef;
+typedef struct { uint32_t CR1, CR3, ISR; uint8_t RDR; } USART_TypeDef;
+typedef struct { int id; USART_TypeDef *Instance; uint32_t ErrorCode; } UART_HandleTypeDef;
 extern UART_HandleTypeDef huart7, huart5;
 #define HAL_OK 0
 #define HAL_ERROR 1
-#define UART_CLEAR_PEF 1
-#define UART_CLEAR_FEF 2
-#define UART_CLEAR_NEF 4
-#define UART_CLEAR_OREF 8
-#define UART_RXDATA_FLUSH_REQUEST 1
-#define __HAL_UART_CLEAR_FLAG(h,f) ((void)(h),(void)(f))
-#define __HAL_UART_SEND_REQ(h,f) ((void)(h),(void)(f))
+#define UART7_IRQn 82
+#define USART_CR1_RE (1U<<2)
+#define USART_CR1_TE (1U<<3)
+#define USART_CR1_IDLEIE (1U<<4)
+#define USART_CR1_RXNEIE_RXFNEIE (1U<<5)
+#define USART_CR1_TCIE (1U<<6)
+#define USART_CR1_TXEIE_TXFNFIE (1U<<7)
+#define USART_CR1_PEIE (1U<<8)
+#define USART_CR1_RTOIE (1U<<26)
+#define USART_CR3_EIE (1U<<0)
+#define USART_CR3_TXFTIE (1U<<23)
+#define USART_CR3_RXFTIE (1U<<28)
+#define USART_ISR_PE (1U<<0)
+#define USART_ISR_FE (1U<<1)
+#define USART_ISR_NE (1U<<2)
+#define USART_ISR_ORE (1U<<3)
+#define USART_ISR_RXNE_RXFNE (1U<<5)
+#define USART_ISR_TC (1U<<6)
+#define USART_ISR_RTOF (1U<<11)
+#define UART_CLEAR_PEF USART_ISR_PE
+#define UART_CLEAR_FEF USART_ISR_FE
+#define UART_CLEAR_NEF USART_ISR_NE
+#define UART_CLEAR_OREF USART_ISR_ORE
+#define UART_CLEAR_IDLEF (1U<<4)
+#define UART_CLEAR_TCF USART_ISR_TC
+#define UART_CLEAR_RTOF USART_ISR_RTOF
+#define UART_RXDATA_FLUSH_REQUEST (1U<<3)
+#define UART_TXDATA_FLUSH_REQUEST (1U<<4)
+#define HAL_UART_ERROR_NONE 0U
+#define HAL_UART_ERROR_PE USART_ISR_PE
+#define HAL_UART_ERROR_FE USART_ISR_FE
+#define HAL_UART_ERROR_NE USART_ISR_NE
+#define HAL_UART_ERROR_ORE USART_ISR_ORE
+#define HAL_UART_ERROR_RTO (1U<<5)
+#define CLEAR_BIT(reg,bits) ((reg) &= ~(uint32_t)(bits))
+#define __HAL_UART_CLEAR_FLAG(h,f) CLEAR_BIT((h)->Instance->ISR,(f))
+#define __HAL_UART_SEND_REQ(h,f) fixture_uart_request((h),(f))
+void fixture_uart_request(UART_HandleTypeDef *,uint32_t);
+void HAL_NVIC_EnableIRQ(int);
+void HAL_NVIC_DisableIRQ(int);
+void HAL_NVIC_ClearPendingIRQ(int);
 #define __DMB() ((void)0)
 uint32_t __get_PRIMASK(void);
 void __disable_irq(void);

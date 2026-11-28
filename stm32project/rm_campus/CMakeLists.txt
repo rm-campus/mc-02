@@ -68,16 +68,26 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
 )
 
 # CAMPUS_DRIVER_INTEGRATION: 自定义源码与生成文件分开维护。
+option(ROBOT_FACTORY_GROUPS "RC factory servo groups with directed gear-change stop and position capture" OFF)
+if(ROBOT_FACTORY_GROUPS)
+    set(servo_uart_source Bsp/Src/robot_group_uart.c)
+    set(servo_task_source App/Src/robot_factory_groups.c App/Src/robot_group_switch.c)
+    set(robot_servo_source "")
+else()
+    set(servo_uart_source Bsp/Src/servo_uart.c)
+    set(servo_task_source App/Src/servo_app.c)
+    set(robot_servo_source App/Src/robot_servo.c)
+endif()
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Bsp/Src/can.c
     Bsp/Src/motor_3508.c
     Bsp/Src/fxi6x.c
-    Bsp/Src/servo_uart.c
+    ${servo_uart_source}
     Bsp/Src/zp_servo.c
     Bsp/Src/fs_servo.c
-    App/Src/servo_app.c
+    ${servo_task_source}
     App/Src/robot_control.c
-    App/Src/robot_servo.c
+    ${robot_servo_source}
     App/Src/robot_servo_usb.c
     Bsp/Src/buzzer.c
     Algorithm/Src/arm_kinematics.c
@@ -126,6 +136,9 @@ endif()
 option(ROBOT_CONTROL_PROFILE "Build the dedicated CH9 whole robot firmware" OFF)
 option(ROBOT_SERVO_TELEMETRY "Add read-only USB servo waveforms to robot control" OFF)
 option(ROBOT_FASHIONSTAR_GRIPPER "Use a Fashion Star U25-M for logical gripper 005" OFF)
+if(ROBOT_FACTORY_GROUPS AND (NOT ROBOT_CONTROL_PROFILE OR ROBOT_SERVO_TELEMETRY OR ROBOT_FASHIONSTAR_GRIPPER OR SERVO_ID_SETUP))
+    message(FATAL_ERROR "RC factory groups require the ordinary five-axis RobotControl profile")
+endif()
 if(ROBOT_FASHIONSTAR_GRIPPER AND NOT ROBOT_CONTROL_PROFILE)
     message(FATAL_ERROR "Fashion Star gripper requires robot control")
 endif()
@@ -150,6 +163,14 @@ if(ROBOT_CONTROL_PROFILE)
     endif()
     target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE ROBOT_CONTROL_ENABLE=1)
     set_target_properties(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME "rm_campus_robot")
+    if(ROBOT_FACTORY_GROUPS)
+        target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE ROBOT_FACTORY_GROUPS=1)
+        set_target_properties(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME "rm_campus_robot_factory_groups")
+        add_custom_command(TARGET ${CMAKE_PROJECT_NAME} POST_BUILD
+            COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${CMAKE_PROJECT_NAME}>
+                    ${CMAKE_CURRENT_BINARY_DIR}/rm_campus_robot_factory_groups.bin
+            VERBATIM)
+    endif()
     if(ROBOT_SERVO_TELEMETRY)
         target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE ROBOT_SERVO_TELEMETRY_ENABLE=1)
         set_target_properties(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME "rm_campus_robot_telemetry")

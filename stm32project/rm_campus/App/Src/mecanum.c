@@ -36,10 +36,15 @@ void Mecanum_Mix(int16_t vertical, int16_t horizontal, int16_t turn, int16_t dea
 }
 
 #if ROBOT_CONTROL_ENABLE
+bool Mecanum_RobotModeEnabled(RobotMode mode)
+{
+    return mode == ROBOT_DRIVE || (!ROBOT_FACTORY_GROUPS && mode == ROBOT_WRIST);
+}
+
 void Mecanum_RobotTargets(const RobotControlState *s, float max_speed, float targets[4])
 {
     float forward=0, right=0, turn=0;
-    if (s->ready && (s->mode==ROBOT_DRIVE || s->mode==ROBOT_WRIST) && max_speed>0.0f) {
+    if (s->ready && Mecanum_RobotModeEnabled(s->mode) && max_speed>0.0f) {
         const bool upper=s->mode==ROBOT_DRIVE;
         float ratio=upper ? ROBOT_UPPER_TURN_FRACTION : ROBOT_LOWER_TURN_FRACTION;
         if (ROBOT_WHEELBASE_M>0.0f && ROBOT_TRACK_M>0.0f && ROBOT_WHEEL_RADIUS_M>0.0f) {

@@ -29,10 +29,12 @@ static uint16_t queued;
 static uint32_t sequence;
 static ServoSnapshot work, published;
 static uint32_t next_poll[SERVO_COUNT], next_move[SERVO_COUNT], next_slot, deadline, guard, request_started;
-static uint8_t boot_phase[SERVO_COUNT], poll_slot;
 static uint32_t last_metadata_retry;
+#if !SERVO_ROBOT_GEAR_ISOLATION
+static uint8_t boot_phase[SERVO_COUNT], poll_slot;
 static unsigned metadata_cursor;
 static bool metadata_retry_current, refresh_after_retry;
+#endif
 static Phase phase;
 static bool auto_request, hardware_ready;
 static char line[ZP_FRAME_MAX];
@@ -47,6 +49,38 @@ static ServoModeReport mode_work, mode_done;
 static uint8_t mode_slot, mode_end_slot, mode_attempt;
 static uint32_t mode_due, mode_deadline, probe_tx_done_ms;
 static bool mode_current, mode_verify, mode_yield_poll;
+#if SERVO_ROBOT_GEAR_ISOLATION
+/* 档位在 RcTask 中立即失效；总线任务按代数撤销队列，并让在途帧自然收尾。 */
+static uint32_t gear_generation, transaction_generation;
+static RobotMode gear_mode;
+static uint8_t gear_slots, fresh_positions;
+enum { ROBOT_META_ID=1U, ROBOT_META_VERSION=2U, ROBOT_META_MODE=4U };
+static uint8_t startup_metadata[SERVO_COUNT], served_moves, served_positions;
+static unsigned background_cursor;
+static uint32_t rx_quiet_wait_start_ms;
+
+static bool gear_allows(RobotMode mode, uint8_t id, ZpOperation op)
+{
+    if (mode == ROBOT_DRIVE)
+        return id == 5U && op == ZP_POSITION && RobotServo_NeedsGripBaseline();
+    if (!RobotServo_IdSelected(mode, id)) return false;
+    if (id == 5U && RobotServo_NeedsGripBaseline())
+        return op >= ZP_POSITION && op <= ZP_MODE;
+    return true;
+}
+
+bool Servo_RobotHasFreshPosition(unsigned slot)
+{
+    return slot < SERVO_COUNT && (fresh_positions & (1U << slot)) &&
+           RobotControl_Get(HAL_GetTick()).generation == gear_generation;
+}
+
+static bool live_gear_allows(unsigned slot, ZpOperation op)
+{
+    const RobotControlState live = RobotControl_Get(HAL_GetTick());
+    return live.ready && live.generation == gear_generation && gear_allows(live.mode, configs[slot].id, op);
+}
+#endif
 #define MODE_SETTLE_MS 100U
 #define MODE_READ_ATTEMPTS 2U
 #define MODE_BATCH_TIMEOUT_MS 4000U
@@ -226,16 +260,47 @@ const char *Servo_ResultName(ServoResult r)
 }
 void Servo_CopySnapshot(ServoSnapshot *out)
 {
-    if(out) { taskENTER_CRITICAL(); *out=published; taskEXIT_CRITICAL(); }
+    if(out) {
+        taskENTER_CRITICAL();
+        *out=published;
+#if SERVO_ROBOT_GEAR_ISOLATION
+        if (RobotControl_Get(HAL_GetTick()).generation != gear_generation)
+            for (unsigned i=0; i<SERVO_COUNT; ++i) out->device[i].target=0;
+#endif
+        taskEXIT_CRITICAL();
+    }
 }
 bool Servo_CopyState(uint8_t id, ServoState *out)
 {
     int i=slot_for(id); if(i<0 || !out)return false;
-    taskENTER_CRITICAL(); *out=published.device[i]; taskEXIT_CRITICAL(); return true;
+    taskENTER_CRITICAL(); *out=published.device[i];
+#if SERVO_ROBOT_GEAR_ISOLATION
+    if (RobotControl_Get(HAL_GetTick()).generation != gear_generation) out->target=0;
+#endif
+    taskEXIT_CRITICAL(); return true;
 }
+#if SERVO_ROBOT_GEAR_ISOLATION
+static void track_rx_quiet_wait(uint32_t now, bool waiting)
+{
+    if (work.rx_quiet_waiting) {
+        const uint32_t elapsed = now - rx_quiet_wait_start_ms;
+        if (elapsed > work.rx_quiet_wait_max_ms) work.rx_quiet_wait_max_ms = elapsed;
+        work.rx_quiet_wait_ms = waiting ? elapsed : 0U;
+    } else if (waiting) {
+        rx_quiet_wait_start_ms = now;
+    }
+    work.rx_quiet_waiting = waiting;
+}
+#endif
 static void publish(uint32_t now)
 {
     work.now_ms=now; ServoUart_CopyStatus(&work.uart);
+#if SERVO_ROBOT_GEAR_ISOLATION
+    for (unsigned i = 0; i < SERVO_COUNT; ++i) {
+        ServoState *s = &work.device[i];
+        s->position_age_ms = s->position_seen ? now - s->position_ms : UINT32_MAX;
+    }
+#endif
     taskENTER_CRITICAL(); work.queued=queued; published=work; taskEXIT_CRITICAL();
 }
 static void remove_at(unsigned i)
@@ -320,6 +385,11 @@ void Servo_ControlStopMask(ServoControlOwner owner,uint8_t slots)
     taskENTER_CRITICAL();
     if(control_owner==SERVO_OWNER_NONE || control_owner==owner) {
         slots&=valid_slots();
+#if SERVO_ROBOT_GEAR_ISOLATION
+        slots &= gear_slots;
+        for (unsigned i=0; i<SERVO_COUNT; ++i)
+            if ((slots&(1U<<i)) && !live_gear_allows(i,ZP_STOP)) slots &= (uint8_t)~(1U<<i);
+#endif
         for(unsigned i=0;i<SERVO_COUNT;++i)if(slots&(1U<<i))cancel_moves(i);
         /* 手动暂停/释力的轴由其手动命令终止，不在其后追加可能改变保持行为的 PDST。 */
         control_stops[owner]|=slots&(uint8_t)~(control_manual_hold[owner]|control_stop_failed[owner]);
@@ -361,6 +431,10 @@ static bool position_mode_required(ServoControlOwner owner)
 }
 static ServoResult validate_motion(ServoControlOwner owner,unsigned slot,uint16_t p,uint16_t ms,uint32_t now)
 {
+#if SERVO_ROBOT_GEAR_ISOLATION
+    if (!live_gear_allows(slot,ZP_MOVE)) return SERVO_DISABLED;
+    if (!Servo_RobotHasFreshPosition(slot)) return SERVO_OFFLINE;
+#endif
     if(motion_requires_reset() || mode_work.ticket)return SERVO_BUSY;
     if(!published.initialized)return SERVO_NOT_READY;
     if(p<configs[slot].minimum || p>configs[slot].maximum || ms>9999U)return SERVO_RANGE;
@@ -388,6 +462,9 @@ static ServoResult enqueue(uint8_t id,ZpOperation op,uint16_t p,uint16_t ms,uint
     taskENTER_CRITICAL();
     ServoState *s=&published.device[slot];
     ServoResult result=SERVO_QUEUED;
+#if SERVO_ROBOT_GEAR_ISOLATION
+    if (!live_gear_allows((unsigned)slot,op)) { taskEXIT_CRITICAL(); return SERVO_DISABLED; }
+#endif
     if(is_motion(op) && (motion_requires_reset() || mode_work.ticket))result=SERVO_BUSY;
     else if(op==ZP_MOVE)result=validate_motion(owner,(unsigned)slot,p,ms,HAL_GetTick());
     else if(!published.initialized)result=SERVO_NOT_READY;
@@ -464,6 +541,12 @@ static ServoResult request_modes(uint8_t position_mode, int probe_slot, uint32_t
     if(SERVO_STATUS_ONLY || !SERVO_BUS_ENABLE)return SERVO_DISABLED;
     if(!ticket)return SERVO_INVALID;
     taskENTER_CRITICAL();
+#if SERVO_ROBOT_GEAR_ISOLATION
+    /* 整组写模式会跨档；单轴维护查询也要经过与自动查询相同的门禁。 */
+    if (probe_slot < 0 || !live_gear_allows((unsigned)probe_slot, ZP_MODE)) {
+        taskEXIT_CRITICAL(); return SERVO_DISABLED;
+    }
+#endif
     ServoResult result=SERVO_QUEUED;
     if(!published.initialized)result=SERVO_NOT_READY;
     else if(mode_work.ticket)result=SERVO_BUSY;
@@ -532,14 +615,23 @@ bool Servo_Init(void)
     mode_current=false;
     ServoRc_Init(now);
     Arm_Init(now);
-    phase=IDLE; line_length=0; poll_slot=0; next_slot=guard=now;
+    phase=IDLE; line_length=0; next_slot=guard=now;
+    last_metadata_retry=now;
+#if SERVO_ROBOT_GEAR_ISOLATION
+    gear_mode=ROBOT_WAIT; gear_generation=transaction_generation=0;
+    gear_slots=fresh_positions=served_moves=served_positions=0;
+    background_cursor=0;
+    memset(startup_metadata,0,sizeof(startup_metadata));
+#else
+    poll_slot=0; metadata_cursor=0; metadata_retry_current=false; refresh_after_retry=false;
+    memset(boot_phase,0,sizeof(boot_phase));
+#endif
 #if SERVO_FASHIONSTAR_GRIPPER
     fs_aligned=fs_repeat=false; fs_attempts=0U;
 #endif
-    last_metadata_retry=now; metadata_cursor=0; metadata_retry_current=false; refresh_after_retry=false;
     for(unsigned i=0;i<SERVO_COUNT;++i) {
         work.device[i].id=configs[i].id;
-        next_poll[i]=next_move[i]=now; boot_phase[i]=0;
+        next_poll[i]=next_move[i]=now;
         if(configs[i].id==255U || configs[i].minimum<500U || configs[i].maximum>2500U || configs[i].minimum>configs[i].maximum) {
             publish(now); return false;
         }
@@ -547,6 +639,9 @@ bool Servo_Init(void)
     }
     work.initialized=SERVO_BUS_ENABLE!=0;
     hardware_ready=SERVO_BUS_ENABLE ? ServoUart_Init() : false;
+#if SERVO_ROBOT_GEAR_ISOLATION
+    if (!hardware_ready) guard=ServoUart_Quiesce()+SERVO_RECOVERY_QUIET_MS;
+#endif
     publish(now); return !SERVO_BUS_ENABLE || hardware_ready;
 }
 
@@ -558,6 +653,43 @@ static void publish_modes(void)
     mode_work.requested_mode=0;
     taskEXIT_CRITICAL();
 }
+#if SERVO_ROBOT_GEAR_ISOLATION
+static void sync_robot_gear(uint32_t now)
+{
+    const RobotControlState rc=RobotControl_Get(now);
+    if (rc.generation==gear_generation && rc.mode==gear_mode) return;
+    taskENTER_CRITICAL();
+    gear_mode=rc.mode;
+    gear_generation=rc.generation;
+    gear_slots=0;
+    fresh_positions=0;
+    work.cancelled+=queued;
+    queued=0;
+    control_owner=SERVO_OWNER_NONE;
+    control_claimed=0;
+    control_stops[SERVO_OWNER_RC]=control_manual_hold[SERVO_OWNER_RC]=0;
+    control_inhibited[SERVO_OWNER_RC]=control_stop_failed[SERVO_OWNER_RC]=0;
+    for (unsigned i=0; i<SERVO_COUNT; ++i) {
+        if (RobotServo_IdSelected(gear_mode,configs[i].id)) gear_slots|=(uint8_t)(1U<<i);
+        work.device[i].target=published.device[i].target=0;
+        const ServoState *s=&work.device[i];
+        startup_metadata[i]=(s->id_seen ? 0U : ROBOT_META_ID) |
+            (s->version_valid ? 0U : ROBOT_META_VERSION) | (s->mode_valid ? 0U : ROBOT_META_MODE);
+        next_poll[i]=now;
+        /* 新档立即查位置；实发 MOVE 的同轴间隔跨档保留，已过期的时刻归到本轮。 */
+        if ((uint32_t)(next_move[i]-now)>SERVO_MOVE_INTERVAL_MS) next_move[i]=now;
+    }
+    if (phase!=IDLE && current.ticket) work.device[current.slot].last_result=SERVO_BUSY;
+    next_slot=now; background_cursor=0; served_moves=served_positions=0;
+    if (mode_work.ticket) {
+        while (mode_slot<mode_end_slot) mode_work.result[mode_slot++]=SERVO_BUSY;
+        publish_modes();
+    }
+    mode_current=mode_yield_poll=false;
+    taskEXIT_CRITICAL();
+    /* 不截断旧帧。它仍占用总线直至正常收尾/超时，但不能再提交状态。 */
+}
+#endif
 static void finish_mode(ServoResult result, uint32_t now, const ZpReply *reply)
 {
     if(current.op==ZP_SET_MODE && phase==REPLY) {
@@ -581,7 +713,7 @@ static void finish_mode(ServoResult result, uint32_t now, const ZpReply *reply)
     if(mode_slot==mode_end_slot)publish_modes();
 }
 
-static void finish(ServoResult result,uint32_t now,const ZpReply *reply)
+static void apply_result(ServoResult result,uint32_t now,const ZpReply *reply)
 {
     ServoState *s=&work.device[current.slot];
     const bool robot_rc = ROBOT_CONTROL_ENABLE && current.owner == SERVO_OWNER_RC;
@@ -603,11 +735,24 @@ static void finish(ServoResult result,uint32_t now,const ZpReply *reply)
             /* 同档恢复从故障后读到的位置开始，丢弃旧的运动目标。 */
             s->online=false;
             s->target=0;
+#if SERVO_ROBOT_GEAR_ISOLATION
+            s->mode_valid=false;
+            fresh_positions &= (uint8_t)~(1U << current.slot);
+            (void)RobotServo_ForgetPosition(current.slot);
+            /* 三次读位置失败后保留已排好的低频重试，PDST 超时也不插队。 */
+            if (s->failures < SERVO_FAIL_LIMIT) next_poll[current.slot]=now;
+#else
             next_poll[current.slot]=now;
+#endif
         }
     }
     /* 可选后台查询缺应答只计超时；真正的通信错误和位置故障仍走原控制保护。 */
-    bool missing_metadata=metadata_retry_current && phase==REPLY && result==SERVO_TIMEOUT;
+#if SERVO_ROBOT_GEAR_ISOLATION
+    const bool background_metadata=auto_request && current.op>=ZP_ID && current.op<=ZP_MODE;
+#else
+    const bool background_metadata=metadata_retry_current;
+#endif
+    bool missing_metadata=background_metadata && phase==REPLY && result==SERVO_TIMEOUT;
     if(result!=SERVO_OK && !mode_current && !missing_metadata) {
         taskENTER_CRITICAL();arm_failure(current.slot);taskEXIT_CRITICAL();
     }
@@ -623,8 +768,21 @@ static void finish(ServoResult result,uint32_t now,const ZpReply *reply)
                 break;
             case ZP_REPLY_POSITION:
                 /* Recheck metadata after an offline device reappears. No stale moves are replayed. */
+#if SERVO_ROBOT_GEAR_ISOLATION
+                if(s->position_seen && !s->online) {
+                    s->version_valid=false;
+                    startup_metadata[current.slot]=ROBOT_META_ID | ROBOT_META_VERSION | ROBOT_META_MODE;
+                }
+#else
                 if(s->position_seen && !s->online)boot_phase[current.slot]=0;
+#endif
                 s->position=reply->value; s->position_ms=now; s->position_seen=true; s->online=true; s->failures=0;
+#if SERVO_ROBOT_GEAR_ISOLATION
+                fresh_positions |= (uint8_t)(1U<<current.slot);
+                if (gear_mode==ROBOT_DRIVE && s->id==5U &&
+                    s->position>=configs[current.slot].minimum && s->position<=configs[current.slot].maximum)
+                    RobotServo_CaptureGripBaseline(s->position);
+#endif
                 break;
             default: break;
             }
@@ -632,20 +790,73 @@ static void finish(ServoResult result,uint32_t now,const ZpReply *reply)
     } else {
         if(result==SERVO_TIMEOUT)++s->timeouts;
         if(current.op==ZP_POSITION && s->failures<255U)++s->failures;
-        if(auto_request && current.op==ZP_VERSION)s->version_valid=false;
     }
+#if SERVO_ROBOT_GEAR_ISOLATION
+    if(background_metadata)startup_metadata[current.slot]&=(uint8_t)~(1U<<(current.op-ZP_ID));
+    if(!mode_current && current.op==ZP_POSITION)
+#else
+    if(result!=SERVO_OK && auto_request && current.op==ZP_VERSION)s->version_valid=false;
     if(auto_request && current.op!=ZP_POSITION && boot_phase[current.slot]<3U)++boot_phase[current.slot];
     /* Repeated movement commands must not postpone feedback polling indefinitely. */
     if(!mode_current && !metadata_retry_current && current.op>=ZP_POSITION && current.op<=ZP_MODE)
+#endif
         next_poll[current.slot]=s->failures>=SERVO_FAIL_LIMIT ? now+SERVO_OFFLINE_RETRY_MS : request_started+SERVO_POLL_PERIOD_MS;
 #if SERVO_JOG_TEST_ENABLE
     finish_jog_request(result,now,reply);
 #endif
     if(mode_current) { finish_mode(result,now,reply); mode_current=false; }
+}
+
+#if SERVO_ROBOT_GEAR_ISOLATION
+/* hardware_ready 为 false 时，guard 就是本轮的恢复截止时刻。切档或重复错误都不续期。 */
+static void begin_uart_recovery(void)
+{
+    if (hardware_ready) {
+        guard=ServoUart_Quiesce()+SERVO_RECOVERY_QUIET_MS;
+        hardware_ready=false;
+        line_length=0;
+    }
+}
+#endif
+
+static void finish(ServoResult result,uint32_t now,const ZpReply *reply)
+{
+#if SERVO_ROBOT_GEAR_ISOLATION
+    /* 帧尚未交给 UART。撤销本地请求时不重置端口，也不给同档其他轴增加静默时间。 */
+    if (phase == IDLE && current.owner != SERVO_OWNER_ARM &&
+        (result == SERVO_BUSY || result == SERVO_OFFLINE || result == SERVO_BAD_MODE)) {
+        ++work.cancelled;
+        if (current.ticket && transaction_generation == RobotControl_Get(HAL_GetTick()).generation) {
+            work.device[current.slot].last_ticket = current.ticket;
+            work.device[current.slot].last_result = result;
+        }
+        return;
+    }
+    /* RcTask 可能在取出字节后、解析应答前换档。代数检查与发布结果必须相对它原子。 */
+    taskENTER_CRITICAL();
+    if (phase!=IDLE) {
+        /* 错误中断可能发生在任务取走字节后：已隔离的事务不能再凭旧回包成功。 */
+        ServoUartStatus uart;
+        ServoUart_CopyStatus(&uart);
+        if (uart.quiesced) result=SERVO_UART_ERROR_RESULT;
+    }
+    if (result==SERVO_UART_ERROR_RESULT || result==SERVO_TX_ERROR ||
+        (result==SERVO_TIMEOUT && phase==TX)) {
+        begin_uart_recovery();
+    } else {
+        /* 只缺应答时 RX 仍健康。晚包可进入 USB 监听，等待期间不会交给新事务。 */
+        guard=now+(result==SERVO_OK ? SERVO_BUS_GAP_MS : SERVO_RECOVERY_QUIET_MS);
+    }
+    if (transaction_generation==RobotControl_Get(HAL_GetTick()).generation) apply_result(result,now,reply);
+    else ++work.cancelled;
+    taskEXIT_CRITICAL();
+#else
+    apply_result(result,now,reply);
     if(result!=SERVO_OK) {
         hardware_ready=ServoUart_Recover();
         guard=now+SERVO_RECOVERY_QUIET_MS;
     } else guard=now+(SERVO_FASHIONSTAR_GRIPPER ? 6U : SERVO_BUS_GAP_MS);
+#endif
 #if SERVO_FASHIONSTAR_GRIPPER
     if (fashionstar_slot(current.slot) && current.op==ZP_POSITION) {
         fs_aligned=result==SERVO_OK;
@@ -653,8 +864,11 @@ static void finish(ServoResult result,uint32_t now,const ZpReply *reply)
         fs_attempts=0U;
     }
 #endif
+#if !SERVO_ROBOT_GEAR_ISOLATION
     if(metadata_retry_current)refresh_after_retry=true;
-    phase=IDLE; line_length=0; metadata_retry_current=false;
+    metadata_retry_current=false;
+#endif
+    phase=IDLE; line_length=0;
 }
 
 static void input_byte(uint8_t c,uint32_t now)
@@ -700,6 +914,101 @@ static void input_byte(uint8_t c,uint32_t now)
     }
 }
 
+#if SERVO_ROBOT_GEAR_ISOLATION
+static bool healthy_position(unsigned slot)
+{
+    const ServoState *s=&work.device[slot];
+    return (gear_slots & fresh_positions & (1U<<slot)) && s->online && !s->failures;
+}
+
+static void select_robot_poll(uint32_t now,unsigned slot,ZpOperation op)
+{
+    current=(Request){.slot=(uint8_t)slot,.op=op};
+    auto_request=true;
+    next_slot=now+SERVO_POLL_SLOT_MS;
+}
+
+static bool take_robot_position(uint32_t now,uint8_t served)
+{
+    if(!due(now,next_slot))return false;
+    if(!gear_slots) {
+        if(gear_mode!=ROBOT_DRIVE || !RobotServo_NeedsGripBaseline())return false;
+        const int grip=slot_for(5U);
+        if(grip<0 || !due(now,next_poll[grip]))return false;
+        select_robot_poll(now,(unsigned)grip,ZP_POSITION);
+        return true;
+    }
+    unsigned oldest=SERVO_COUNT;
+    uint32_t oldest_age=0;
+    for(unsigned i=0;i<SERVO_COUNT;++i) {
+        if((served&(1U<<i)) || !healthy_position(i) || !due(now,next_poll[i]))continue;
+        const uint32_t age=now-work.device[i].position_ms;
+        if(oldest==SERVO_COUNT || age>oldest_age) { oldest=i; oldest_age=age; }
+    }
+    if(oldest==SERVO_COUNT)return false;
+    select_robot_poll(now,oldest,ZP_POSITION);
+    served_positions|=(uint8_t)(1U<<oldest);
+    return true;
+}
+
+static bool robot_background_fits(uint32_t now,ZpOperation op)
+{
+    uint32_t ages[SERVO_COUNT];
+    unsigned count=0;
+    for(unsigned i=0;i<SERVO_COUNT;++i) {
+        if(!healthy_position(i))continue;
+        const uint32_t age=now-work.device[i].position_ms;
+        unsigned index=count++;
+        while(index && ages[index-1U]<age) {
+            ages[index]=ages[index-1U];
+            --index;
+        }
+        ages[index]=age;
+    }
+    /* 预留后台超时、恢复静默和按位置年龄逐台回读的时间。 */
+    uint32_t delay=SERVO_TX_TIMEOUT_MS+SERVO_RECOVERY_QUIET_MS+
+        (op==ZP_MODE ? SERVO_MODE_REPLY_TIMEOUT_MS : SERVO_REPLY_TIMEOUT_MS);
+    const uint32_t position_time=SERVO_TX_TIMEOUT_MS+SERVO_REPLY_TIMEOUT_MS+SERVO_BUS_GAP_MS;
+    for(unsigned i=0;i<count;++i) {
+        delay+=position_time>SERVO_POLL_SLOT_MS ? position_time : SERVO_POLL_SLOT_MS;
+        if(ages[i]+delay>=SERVO_POSITION_STALE_MS)return false;
+    }
+    return true;
+}
+
+static bool take_robot_background(uint32_t now)
+{
+    if(!gear_slots || !due(now,next_slot))return false;
+    /* 跨操作和 ID 轮换。首轮 PRAD 先探测各轴，再补读 PID/PVER/PMOD。 */
+    const unsigned count=(ZP_MODE-ZP_POSITION+1U)*SERVO_COUNT;
+    for(unsigned n=0;n<count;++n) {
+        const unsigned index=(background_cursor+n)%count;
+        const unsigned slot=index%SERVO_COUNT;
+        if(!(gear_slots&(1U<<slot)))continue;
+        const ZpOperation op=(ZpOperation)(ZP_POSITION+index/SERVO_COUNT);
+        const ServoState *s=&work.device[slot];
+        const bool healthy=healthy_position(slot);
+        bool retry=false;
+        if(op==ZP_POSITION) {
+            if(healthy || !due(now,next_poll[slot]))continue;
+        } else {
+            if(!healthy || mode_work.ticket || control_owner==SERVO_OWNER_ARM)continue;
+            if(!(startup_metadata[slot]&(1U<<(op-ZP_ID)))) {
+                const bool missing=(op==ZP_VERSION && !s->version_valid) || (op==ZP_MODE && !s->mode_valid);
+                if(!missing || now-last_metadata_retry<SERVO_METADATA_RETRY_MS)continue;
+                retry=true;
+            }
+        }
+        if(!robot_background_fits(now,op))continue;
+        select_robot_poll(now,slot,op);
+        background_cursor=(index+1U)%count;
+        served_moves=served_positions=0;
+        if(retry)last_metadata_retry=now;
+        return true;
+    }
+    return false;
+}
+#else
 static bool take_metadata_retry(uint32_t now,uint32_t oldest_age)
 {
     if(now-last_metadata_retry<SERVO_METADATA_RETRY_MS || mode_work.ticket || control_owner==SERVO_OWNER_ARM)
@@ -727,9 +1036,14 @@ static bool take_metadata_retry(uint32_t now,uint32_t oldest_age)
     }
     return false;
 }
+#endif
 
 static bool take_poll(uint32_t now,bool positions_only)
 {
+#if SERVO_ROBOT_GEAR_ISOLATION
+    (void)positions_only;
+    return take_robot_position(now,served_positions);
+#else
     if(!due(now,next_slot))return false;
 #if FS_GRIPPER_BENCH_ISOLATION
     const RobotMode robot_mode=RobotControl_Get(now).mode;
@@ -773,6 +1087,7 @@ static bool take_poll(uint32_t now,bool positions_only)
         current=(Request){.slot=(uint8_t)i,.op=op}; auto_request=true; return true;
     }
     return false;
+#endif
 }
 static bool take_mode_request(uint32_t now)
 {
@@ -831,9 +1146,39 @@ static bool take_request(uint32_t now,bool positions_only)
     if(take_mode_request(now))return true;
     if(take_poll(now,positions_only)) { mode_yield_poll=false; return true; }
     taskENTER_CRITICAL();
-    for(unsigned i=0;i<queued;++i)if(queue[i].op!=ZP_MOVE || due(now,next_move[queue[i].slot])) { take=(int)i;break; }
+#if SERVO_ROBOT_GEAR_ISOLATION
+    int repeated_move=-1;
+#endif
+    for(unsigned i=0;i<queued;++i) {
+        if(queue[i].op==ZP_MOVE && !due(now,next_move[queue[i].slot]))continue;
+#if SERVO_ROBOT_GEAR_ISOLATION
+        if(queue[i].op==ZP_MOVE && (served_moves&(1U<<queue[i].slot))) {
+            if(repeated_move<0)repeated_move=(int)i;
+            continue;
+        }
+#endif
+        take=(int)i;
+        break;
+    }
+#if SERVO_ROBOT_GEAR_ISOLATION
+    /* 每个到期轴先获一次 MOVE 机会；给后台一次机会后再开始下一轮。 */
+    if(take<0) {
+        if(take_robot_background(now) || (repeated_move<0 && take_robot_position(now,0U))) {
+            mode_yield_poll=false;
+            taskEXIT_CRITICAL();
+            return true;
+        }
+        take=repeated_move;
+    }
+#endif
     if(take>=0) {
         current=queue[take];
+#if SERVO_ROBOT_GEAR_ISOLATION
+        if(current.op==ZP_MOVE) {
+            served_moves|=(uint8_t)(1U<<current.slot);
+            served_positions=0;
+        }
+#endif
 #if SERVO_FASHIONSTAR_GRIPPER
         if (current.op==ZP_MOVE && fashionstar_slot(current.slot) && !fs_aligned) {
             /* 等回包时保留队列中的目标，继续允许摇杆合并或切档撤销。 */
@@ -851,6 +1196,9 @@ void Servo_Process(uint32_t now)
 {
     Arm_Process(now); /* 速度IK独立接收应用层指令；默认关闭。 */
     if(!work.initialized || !SERVO_BUS_ENABLE)return;
+#if SERVO_ROBOT_GEAR_ISOLATION
+    sync_robot_gear(now);
+#endif
 #if SERVO_JOG_TEST_ENABLE
     jog_tick(now);
 #endif
@@ -863,7 +1211,16 @@ void Servo_Process(uint32_t now)
     for(unsigned i=0;i<SERVO_COUNT;++i) {
         ServoState *s=&work.device[i];
         if(s->online && (s->failures>=SERVO_FAIL_LIMIT || (uint32_t)(now-s->position_ms)>=SERVO_POSITION_STALE_MS)) {
-            s->online=false; s->mode_valid=false; boot_phase[i]=3;
+            s->online=false; s->mode_valid=false;
+#if SERVO_ROBOT_GEAR_ISOLATION
+            const uint8_t bit=(uint8_t)(1U<<i);
+            fresh_positions &= (uint8_t)~bit;
+            s->target=0;
+            /* 同一轮可能紧接着收到 PRAD，先清理本轴积分，下次从新回读接管。 */
+            if (RobotServo_ForgetPosition(i)) Servo_RcStopMask(bit);
+#else
+            boot_phase[i]=3;
+#endif
             cancel_moves(i);
             taskENTER_CRITICAL();arm_failure(i);taskEXIT_CRITICAL();
         }
@@ -876,7 +1233,11 @@ void Servo_Process(uint32_t now)
             if(control_owner==SERVO_OWNER_ARM)for(unsigned i=0;i<SERVO_COUNT;++i)
                 if(control_claimed&(1U<<i)) { arm_failure(i);break; }
             taskEXIT_CRITICAL();
+#if SERVO_ROBOT_GEAR_ISOLATION
+            begin_uart_recovery();
+#else
             hardware_ready=ServoUart_Recover();guard=now+SERVO_RECOVERY_QUIET_MS;line_length=0;
+#endif
         }
     }
     if(phase==TX && (events&SERVO_UART_TX_DONE)) {
@@ -914,9 +1275,19 @@ void Servo_Process(uint32_t now)
     if(phase!=IDLE && due(now,deadline)) {
         if(phase==TX) {
             /* 到期边界再看中断侧状态：已发生的 TC/错误留给下一轮取事件和读环。 */
+#if SERVO_ROBOT_GEAR_ISOLATION
+            taskENTER_CRITICAL();
+#endif
             ServoUartStatus uart;
             ServoUart_CopyStatus(&uart);
+#if SERVO_ROBOT_GEAR_ISOLATION
+            /* 到期这个 tick 优先让已挂起的 TC/错误 IRQ 收尾；回调始终不来仍须退出 TX。 */
+            if(uart.ready && uart.transmitting &&
+               (!ServoUart_TxIrqPending() || due(now,deadline+1U))) finish(SERVO_TIMEOUT,now,NULL);
+            taskEXIT_CRITICAL();
+#else
             if(uart.ready && uart.transmitting)finish(SERVO_TIMEOUT,now,NULL);
+#endif
         } else {
 #if SERVO_FASHIONSTAR_GRIPPER
             if (current.op==ZP_POSITION && fashionstar_slot(current.slot) &&
@@ -934,10 +1305,31 @@ void Servo_Process(uint32_t now)
     }
     if(phase==IDLE && due(now,guard)) {
         ServoUartStatus p; ServoUart_CopyStatus(&p);
+#if SERVO_ROBOT_GEAR_ISOLATION
+        /* UART7 RX 中断更新的 tick 可能晚于本轮 Servo_Process 的入口。 */
+        const bool rx_quiet = HAL_GetTick() - p.last_rx_ms >= SERVO_BUS_GAP_MS;
+        const bool gear_uses_bus = gear_slots || (gear_mode == ROBOT_DRIVE && RobotServo_NeedsGripBaseline());
+        track_rx_quiet_wait(now, gear_uses_bus && hardware_ready && p.ready && !rx_quiet);
+#else
+        const bool rx_quiet = now - p.last_rx_ms >= SERVO_BUS_GAP_MS;
+#endif
+#if SERVO_ROBOT_GEAR_ISOLATION
+        if(!hardware_ready) {
+            ++work.uart_recovery_attempts;
+            hardware_ready=ServoUart_Recover();
+            guard=HAL_GetTick()+(hardware_ready ? SERVO_BUS_GAP_MS : SERVO_RECOVERY_QUIET_MS);
+        } else if(!p.ready) {
+            /* 错误可能刚发生在 TakeEvents 后。沿用中断侧首次故障时间。 */
+            begin_uart_recovery();
+#else
         if(!hardware_ready || !p.ready) {
             hardware_ready=ServoUart_Recover(); guard=now+SERVO_RECOVERY_QUIET_MS;
-        } else if((uint32_t)(now-p.last_rx_ms)>=SERVO_BUS_GAP_MS && take_request(now,positions_only)) {
+#endif
+        } else if(rx_quiet && take_request(now,positions_only)) {
             request_started=now;
+#if SERVO_ROBOT_GEAR_ISOLATION
+            transaction_generation=gear_generation;
+#endif
             ServoState *s=&work.device[current.slot];
             bool motion=current.op==ZP_MOVE || current.op==ZP_RESUME || current.op==ZP_TORQUE_ON;
             if(motion && motion_requires_reset())finish(SERVO_BUSY,now,NULL);
@@ -972,7 +1364,23 @@ void Servo_Process(uint32_t now)
                 taskENTER_CRITICAL();
                 bool obsolete = current.op==ZP_MOVE && current.owner==SERVO_OWNER_RC &&
                     !RobotServo_CanTransmit(s->id, HAL_GetTick());
+#if SERVO_ROBOT_GEAR_ISOLATION
+                /* 覆盖所有出站帧，包括查询、补读、停止、手动队列与模式事务。 */
+                obsolete |= !live_gear_allows(current.slot,current.op) ||
+                    (motion && !Servo_RobotHasFreshPosition(current.slot));
+                const bool expired = motion && (HAL_GetTick()-s->position_ms >= SERVO_POSITION_STALE_MS);
+                if (!obsolete && expired) {
+                    finish(SERVO_OFFLINE, now, NULL);
+                    taskEXIT_CRITICAL();
+                    publish(HAL_GetTick());
+                    return;
+                }
+#endif
                 bool sent = !obsolete && n && ServoUart_Send(frame,(uint16_t)n);
+#if SERVO_ROBOT_GEAR_ISOLATION
+                /* 从 UART 接受该帧起计算 TX 超时和 MOVE 间隔。 */
+                if (sent) now=HAL_GetTick();
+#endif
                 taskEXIT_CRITICAL();
                 /* 切档撤销排队动作是正常操作，不能触发驱动错误路径的 PDST。 */
                 if(obsolete) { publish(now); return; }
@@ -1007,6 +1415,9 @@ void Servo_Process(uint32_t now)
             }
         }
     }
+#if SERVO_ROBOT_GEAR_ISOLATION
+    else track_rx_quiet_wait(now, false);
+#endif
     publish(now);
 }
 

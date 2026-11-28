@@ -1,13 +1,6 @@
 #ifndef SERVO_CONFIG_H
 #define SERVO_CONFIG_H
 #include "robot_control_config.h"
-/* USB 监测固件默认镜像 UART7 实际收到的字节；设 0 可关闭自动输出。 */
-#ifndef SERVO_RX_TRACE_ENABLE
-#define SERVO_RX_TRACE_ENABLE SERVO_STATUS_ONLY
-#endif
-#if (SERVO_RX_TRACE_ENABLE != 0 && SERVO_RX_TRACE_ENABLE != 1) || (SERVO_RX_TRACE_ENABLE && !SERVO_STATUS_ONLY)
-#error "Servo RX tracing requires the USB servo monitor profile"
-#endif
 /* 调试监测固件上的定向点动。置 0 后 USB 恢复只接受 servo_status。 */
 #ifndef SERVO_JOG_TEST_ENABLE
 #define SERVO_JOG_TEST_ENABLE SERVO_STATUS_ONLY
@@ -59,6 +52,29 @@
 #ifndef SERVO_FASHIONSTAR_GRIPPER
 #define SERVO_FASHIONSTAR_GRIPPER 0
 #endif
+#if ROBOT_FACTORY_GROUPS
+#if !ROBOT_CONTROL_ENABLE || ROBOT_SERVO_TELEMETRY_ENABLE || SERVO_FASHIONSTAR_GRIPPER || !SERVO_BUS_ENABLE
+#error "Factory group TX requires exclusive ownership of UART7 in five-axis robot mode"
+#endif
+/* 初次接管按上电姿态估计；实际关节须对齐此位置。 */
+#define ROBOT_GROUP_BOOT_P 1500U
+/* 五轴相对于协议零位的单侧电控限位，单位为度。 */
+#define ROBOT_GROUP_LIMIT_DEG   90U
+/* 本预设不查询模式，按 ID 001～005 填实际跨度：PMOD1/2 为 270°，PMOD3/4 为 180°。
+ * SERVO_RC_AXIS_TABLE 第五项方向为 +1 时，CH1 正杆朝配置的闭合端移动；-1 反向。 */
+#ifndef ROBOT_GROUP_SPAN_DEG_BY_ID
+#define ROBOT_GROUP_SPAN_DEG_BY_ID {270.0f, 270.0f, 270.0f, 270.0f, 270.0f}
+#endif
+#endif
+/* 使用逐轴查询/监听的分档预设；纯发送预设有独立的档位门控。 */
+#define SERVO_ROBOT_GEAR_ISOLATION (ROBOT_CONTROL_ENABLE && !ROBOT_SERVO_TELEMETRY_ENABLE && !SERVO_FASHIONSTAR_GRIPPER && !ROBOT_FACTORY_GROUPS)
+/* 台架监测与普通分档整机默认通过 USB 镜像 UART7 接收；置 0 关闭镜像。 */
+#ifndef SERVO_RX_TRACE_ENABLE
+#define SERVO_RX_TRACE_ENABLE (SERVO_STATUS_ONLY || SERVO_ROBOT_GEAR_ISOLATION)
+#endif
+#if (SERVO_RX_TRACE_ENABLE != 0 && SERVO_RX_TRACE_ENABLE != 1) || (SERVO_RX_TRACE_ENABLE && !SERVO_STATUS_ONLY && !SERVO_ROBOT_GEAR_ISOLATION)
+#error "Servo RX tracing requires the servo monitor or the gear-isolated robot profile"
+#endif
 #if SERVO_FASHIONSTAR_GRIPPER && !ROBOT_CONTROL_ENABLE
 #error "Fashion Star gripper requires robot control"
 #endif
@@ -97,8 +113,14 @@
 #define SERVO_METADATA_RETRY_MS 1000U /* UART7 全总线的后台模式/版本补读间隔。 */
 #define SERVO_OFFLINE_RETRY_MS 1000U
 #define SERVO_FAIL_LIMIT 3U
-#define SERVO_POSITION_STALE_MS (SERVO_FASHIONSTAR_GRIPPER ? 350U : 200U)
+#if SERVO_ROBOT_GEAR_ISOLATION || ROBOT_FACTORY_GROUPS
+/* 普通整机仍每 20 ms 计算目标；每轴 MOVE 最短间隔和遥控帧的名义 T 为 40 ms。 */
+#define SERVO_MOVE_INTERVAL_MS 40U
+#define SERVO_POSITION_STALE_MS 300U
+#else
 #define SERVO_MOVE_INTERVAL_MS 20U
+#define SERVO_POSITION_STALE_MS (SERVO_FASHIONSTAR_GRIPPER ? 350U : 200U)
+#endif
 #define SERVO_RECOVERY_QUIET_MS 30U
 #define SERVO_BUS_GAP_MS 1U
 #define SERVO_TASK_FLAG 1U

@@ -95,11 +95,44 @@ static void fashionstar_gripper(void)
 }
 #endif
 
+#if ROBOT_SERVO_TELEMETRY_ENABLE
+static void usb_waveform(void)
+{
+    usb.ready=true;
+    rc.switch_c=ROBOT_SWITCH_DOWN;
+    positions[4]=1400;
+    assert(Servo_Init());
+    host_input("servo_status\nservo_move 005 2000 20\n");
+    operate(700);
+    assert(!usb_rx_len && !moves && state(5).position==1400);
+
+    bool found_gripper=false;
+    for(const char *line=output;*line;) {
+        unsigned long ms;
+        long gear, p[5];
+        assert(sscanf(line,"servo_wave:%lu,%ld,%ld,%ld,%ld,%ld,%ld",
+                      &ms,&gear,&p[0],&p[1],&p[2],&p[3],&p[4])==7);
+        found_gripper|=gear==-1 && p[4]==1400;
+        const char *end=strchr(line,'\n');
+        assert(end);
+        line=end+1;
+    }
+    assert(found_gripper);
+    puts("PASS: RobotControl USB servo_wave position and read-only input");
+}
+#endif
+
 int main(int argc,char **argv)
 {
-#if !SERVO_FASHIONSTAR_GRIPPER
+#if !SERVO_FASHIONSTAR_GRIPPER && !ROBOT_SERVO_TELEMETRY_ENABLE
     (void)argc;
     (void)argv;
+#endif
+#if ROBOT_SERVO_TELEMETRY_ENABLE
+    if (argc==2 && !strcmp(argv[1],"usb_waveform")) {
+        usb_waveform();
+        return 0;
+    }
 #endif
 #if SERVO_FASHIONSTAR_GRIPPER
     if (argc==2 && !strcmp(argv[1],"fashionstar")) {
@@ -108,23 +141,36 @@ int main(int argc,char **argv)
     }
 #endif
     wheels();
-    rc.switch_c=ROBOT_SWITCH_DOWN;rc.rocker_r_v=660;
     mode_reply_mask&=~2U; /* ID2 只回位置。 */
     modes[2]=5;           /* ID3 回报非定位模式，整机仍下发 P/T。 */
-    assert(Servo_Init());operate(850);
+    assert(Servo_Init());
+#if SERVO_ROBOT_GEAR_ISOLATION
+    rc.switch_c=ROBOT_SWITCH_UP;
+    operate(850);
+    assert(state(5).position_seen);
+#endif
+    rc.switch_c=ROBOT_SWITCH_DOWN;rc.rocker_r_v=660;
+    operate(850);
     assert(positions[4]==1500 && moves==0);
     rc.rocker_r_v=0;operate(50); rc.rocker_r_v=330;operate(3500);
     assert(positions[4]==2000);
-    /* 已上队列但还未发出的目标不能在切档后冒出来；也不能用测得的夹持位置覆盖目标。 */
+    /* 已上队列但还未发出的目标不能在切档后冒出来。 */
     assert(Servo_RcMovePulse(5,2200,20,NULL)==SERVO_QUEUED);
     rc.switch_c=ROBOT_SWITCH_UP;rc.last_valid_ms=tick;++rc.frame_count;Fxi6x_OnFrame(&rc);
     rc.rocker_r_v=-660;operate(300);
     assert(positions[4]==2000 && grip_stops==0);
     positions[4]=1800; /* 模拟物体阻挡，协议反馈位置偏离已经发送的 P2000。 */
     rc.switch_c=ROBOT_SWITCH_DOWN;operate(300);
+#if SERVO_ROBOT_GEAR_ISOLATION
+    assert(positions[4]==1800 && state(5).target==0U);
+    rc.rocker_r_v=-200;operate(100);assert(positions[4]==1800 && state(5).target==0U);
+    rc.rocker_r_v=-196;
+#else
     assert(positions[4]==1800 && state(5).target==2000);
     rc.rocker_r_v=-332;operate(100);assert(state(5).target==2000);
-    rc.rocker_r_v=-328;operate(100);rc.rocker_r_v=0;operate(3500);
+    rc.rocker_r_v=-328;
+#endif
+    operate(100);rc.rocker_r_v=0;operate(3500);
     assert(positions[4]==1500);
     rc.rocker_r_v=-660;operate(7000);
     assert(positions[4]==2500);

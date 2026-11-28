@@ -22,6 +22,9 @@
 #include "stm32h7xx_it.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#if ROBOT_FACTORY_GROUPS
+#include "robot_group_uart.h"
+#endif
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -236,7 +239,11 @@ void FDCAN1_IT0_IRQHandler(void)
 
 void UART7_IRQHandler(void)
 {
+#if ROBOT_FACTORY_GROUPS
+  RobotGroupUart_IRQHandler();
+#else
   HAL_UART_IRQHandler(&huart7);
+#endif
 }
 
 /* USER CODE BEGIN 1 */

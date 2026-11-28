@@ -13,18 +13,26 @@
 
 void Campus_UsbOnReceive(const uint8_t *data, uint16_t length)
 {
-    /* 公用按行接收入口；监测固件按配置分派状态查询与定向点动。 */
+#if ROBOT_CONTROL_ENABLE
+    (void)data;
+    (void)length;
+#else
     FlashTasks_UsbInput(data, length);
+#endif
 }
 
 void Campus_UsbProcess(void)
 {
     UsbSerial_Process();
-#if ROBOT_SERVO_TELEMETRY_ENABLE
+#if ROBOT_CONTROL_ENABLE
     /* 整机回传只发送监测数据，不分派 USB 控制指令。 */
     uint8_t discarded[USB_APP_RX_CHUNK];
     (void)UsbSerial_Read(discarded, sizeof(discarded));
+#if ROBOT_SERVO_TELEMETRY_ENABLE
     RobotServoUsb_Process();
+#elif SERVO_RX_TRACE_ENABLE
+    ServoUsb_Process();
+#endif
 #else
     UsbSerialStatus usb;
     UsbSerial_GetStatus(&usb);

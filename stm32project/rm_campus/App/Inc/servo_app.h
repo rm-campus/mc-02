@@ -14,6 +14,9 @@ typedef struct {
     uint32_t position_ms, replies, timeouts, last_ticket;
     ServoResult last_result;
     char version[ZP_VERSION_MAX];
+#if SERVO_ROBOT_GEAR_ISOLATION
+    uint32_t position_age_ms; /* 快照时距最后一次有效 PRAD 的毫秒数，未收到时为 UINT32_MAX。 */
+#endif
 } ServoState;
 typedef struct {
     ServoState device[SERVO_COUNT];
@@ -21,6 +24,12 @@ typedef struct {
     uint32_t now_ms, malformed, unexpected, coalesced, cancelled;
     uint16_t queued;
     bool initialized, enabled;
+#if SERVO_ROBOT_GEAR_ISOLATION
+    /* 档位需要舵机服务且 UART 就绪时，RX 静默条件阻止调度的当前和最长时长。 */
+    uint32_t rx_quiet_wait_ms, rx_quiet_wait_max_ms;
+    bool rx_quiet_waiting;
+    uint32_t uart_recovery_attempts; /* 启动后实际重置并重挂 UART7 的次数，含失败重试。 */
+#endif
 } ServoSnapshot;
 typedef struct {
     uint32_t ticket;
@@ -57,6 +66,10 @@ ServoResult Servo_Pause(uint8_t id, uint32_t *ticket);
 ServoResult Servo_Resume(uint8_t id, uint32_t *ticket);
 void Servo_CopySnapshot(ServoSnapshot *out);
 bool Servo_CopyState(uint8_t id, ServoState *out);
+#if SERVO_ROBOT_GEAR_ISOLATION
+/* ServoBusTask 内使用：本次入档后已发起 PRAD 并收到匹配的位置应答。 */
+bool Servo_RobotHasFreshPosition(unsigned slot);
+#endif
 /* 自动控制源只允许一个持有总线运动控制权；手动查询和停止不需要持有权。 */
 typedef enum { SERVO_OWNER_NONE=0, SERVO_OWNER_RC=1, SERVO_OWNER_ARM=2 } ServoControlOwner;
 /* 掩码使用 SERVO_DEVICE_TABLE 的槽位，不能直接把总线 ID 当作位号。

@@ -13,7 +13,10 @@
 #include "fs_servo.h"
 #endif
 
-UART_HandleTypeDef huart7={7},huart5={5};
+static USART_TypeDef uart7_regs;
+UART_HandleTypeDef huart7={.id=7,.Instance=&uart7_regs},huart5={.id=5};
+static bool uart7_irq_enabled=true,uart7_irq_pending;
+static unsigned uart7_rx_arms;
 static uint32_t tick,mask; static unsigned depth;
 static bool receive_mode,tx_pending,drop_tc,drop_move_tc,fail_tx;
 static bool uart_unavailable;
@@ -44,14 +47,60 @@ osThreadId_t osThreadGetId(void){return (void *)1;}
 uint32_t osThreadFlagsSet(osThreadId_t t,uint32_t f){(void)t;return f;}
 uint32_t osThreadFlagsWait(uint32_t f,uint32_t o,uint32_t n){(void)f;(void)o;(void)n;return 0;}
 int32_t osDelay(uint32_t n){(void)n;return 0;}
-int HAL_UART_Abort(UART_HandleTypeDef *h){assert(h==&huart7);rx_byte=NULL;tx_pending=false;return HAL_OK;}
-int HAL_UART_AbortReceive(UART_HandleTypeDef *h){assert(h==&huart7);rx_byte=NULL;return HAL_OK;}
-int HAL_HalfDuplex_EnableReceiver(UART_HandleTypeDef *h){assert(h==&huart7);receive_mode=true;return HAL_OK;}
-int HAL_HalfDuplex_EnableTransmitter(UART_HandleTypeDef *h){assert(h==&huart7&&!rx_byte);receive_mode=false;return HAL_OK;}
-int HAL_UART_Receive_IT(UART_HandleTypeDef *h,uint8_t *p,uint16_t n){
+void HAL_NVIC_EnableIRQ(int irq){assert(irq==UART7_IRQn);uart7_irq_enabled=true;}
+void HAL_NVIC_DisableIRQ(int irq){assert(irq==UART7_IRQn);uart7_irq_enabled=false;}
+void HAL_NVIC_ClearPendingIRQ(int irq){assert(irq==UART7_IRQn);uart7_irq_pending=false;}
+void fixture_uart_request(UART_HandleTypeDef *h,uint32_t request)
+{
+    assert(h==&huart7);
+    if(request&UART_RXDATA_FLUSH_REQUEST) {
+        CLEAR_BIT(uart7_regs.ISR,USART_ISR_RXNE_RXFNE);
+        uart7_regs.RDR=0U;
+    }
+}
+int HAL_UART_AbortReceive(UART_HandleTypeDef *h)
+{
+    assert(h==&huart7);
+    CLEAR_BIT(uart7_regs.CR1,USART_CR1_RXNEIE_RXFNEIE|USART_CR1_PEIE);
+    CLEAR_BIT(uart7_regs.CR3,USART_CR3_EIE|USART_CR3_RXFTIE);
+    rx_byte=NULL;
+    return HAL_OK;
+}
+int HAL_UART_Abort(UART_HandleTypeDef *h)
+{
+    assert(h==&huart7);
+    CLEAR_BIT(uart7_regs.CR1,USART_CR1_TCIE|USART_CR1_TXEIE_TXFNFIE);
+    CLEAR_BIT(uart7_regs.CR3,USART_CR3_TXFTIE);
+    tx_pending=false;
+    h->ErrorCode=HAL_UART_ERROR_NONE;
+    return HAL_UART_AbortReceive(h);
+}
+int HAL_HalfDuplex_EnableReceiver(UART_HandleTypeDef *h)
+{
+    assert(h==&huart7);
+    CLEAR_BIT(uart7_regs.CR1,USART_CR1_TE);
+    uart7_regs.CR1|=USART_CR1_RE;
+    receive_mode=true;
+    return HAL_OK;
+}
+int HAL_HalfDuplex_EnableTransmitter(UART_HandleTypeDef *h)
+{
+    assert(h==&huart7&&!rx_byte);
+    CLEAR_BIT(uart7_regs.CR1,USART_CR1_RE);
+    uart7_regs.CR1|=USART_CR1_TE;
+    receive_mode=false;
+    return HAL_OK;
+}
+int HAL_UART_Receive_IT(UART_HandleTypeDef *h,uint8_t *p,uint16_t n)
+{
     assert(h==&huart7&&receive_mode&&!rx_byte&&n==1);
+    ++uart7_rx_arms;
     if(uart_unavailable)return HAL_ERROR;
-    rx_byte=p;return HAL_OK;
+    h->ErrorCode=HAL_UART_ERROR_NONE;
+    uart7_regs.CR1|=USART_CR1_RXNEIE_RXFNEIE|USART_CR1_PEIE;
+    uart7_regs.CR3|=USART_CR3_EIE;
+    rx_byte=p;
+    return HAL_OK;
 }
 int HAL_UART_Transmit_IT(UART_HandleTypeDef *h,const uint8_t *p,uint16_t n)
 {
@@ -66,6 +115,8 @@ int HAL_UART_Transmit_IT(UART_HandleTypeDef *h,const uint8_t *p,uint16_t n)
     assert(n>=2U && n<sizeof(tx) && p[n-1U]=='!');
     assert(!memchr(p,'\r',n) && !memchr(p,'\n',n));
     if(fail_tx && n==15U && p[9]=='T'){fail_tx=false;return HAL_ERROR;} /* Fail the motion, not an intervening due query. */
+    CLEAR_BIT(uart7_regs.ISR,USART_ISR_TC);
+    uart7_regs.CR1|=USART_CR1_TCIE;
     memcpy(tx,p,n);tx[n]=0;tx_pending=true;tx_due=tick+2;++tx_count;
 #if SERVO_STATUS_ONLY && !SERVO_JOG_TEST_ENABLE
     assert(n >= 4 && (!strcmp(tx+4,"PID!") || !strcmp(tx+4,"PVER!") ||
@@ -74,9 +125,60 @@ int HAL_UART_Transmit_IT(UART_HandleTypeDef *h,const uint8_t *p,uint16_t n)
     assert(!strstr(tx,"#255")&&!strstr(tx,"PBD")&&!strstr(tx,"PP"));
     return HAL_OK;
 }
+#if SERVO_ROBOT_GEAR_ISOLATION
+static void fixture_uart_dispatch(void)
+{
+    if(!uart7_irq_enabled || !uart7_irq_pending || mask)return;
+    uart7_irq_pending=false;
+    const uint32_t cr1=uart7_regs.CR1, cr3=uart7_regs.CR3, isr=uart7_regs.ISR;
+    const bool receive_pending=(isr&USART_ISR_RXNE_RXFNE) && (cr1&USART_CR1_RXNEIE_RXFNEIE);
+    uint32_t enabled_errors=0U;
+    if(cr1&USART_CR1_PEIE)enabled_errors|=USART_ISR_PE;
+    if(cr1&USART_CR1_RXNEIE_RXFNEIE)enabled_errors|=USART_ISR_ORE;
+    if(cr3&USART_CR3_EIE)enabled_errors|=USART_ISR_FE|USART_ISR_NE|USART_ISR_ORE;
+    const uint32_t rx_errors=isr&enabled_errors;
+    if(rx_errors) {
+        /* HAL sets ErrorCode before invoking the receive callback for an errored RDR. */
+        huart7.ErrorCode|=rx_errors;
+        CLEAR_BIT(uart7_regs.ISR,rx_errors);
+    }
+    if(receive_pending) {
+        assert(rx_byte);
+        *rx_byte=uart7_regs.RDR;
+        rx_byte=NULL;
+        CLEAR_BIT(uart7_regs.ISR,USART_ISR_RXNE_RXFNE);
+        CLEAR_BIT(uart7_regs.CR1,USART_CR1_RXNEIE_RXFNEIE|USART_CR1_PEIE);
+        CLEAR_BIT(uart7_regs.CR3,USART_CR3_EIE);
+        HAL_UART_RxCpltCallback(&huart7);
+    }
+    if(rx_errors) {
+        const bool blocking=huart7.ErrorCode&HAL_UART_ERROR_ORE;
+        if(blocking)(void)HAL_UART_AbortReceive(&huart7);
+        Bsp_UnhandledUartError(&huart7);
+        if(!blocking)huart7.ErrorCode=HAL_UART_ERROR_NONE;
+    } else if(!receive_pending && (isr&USART_ISR_TC) && (cr1&USART_CR1_TCIE)) {
+        CLEAR_BIT(uart7_regs.CR1,USART_CR1_TCIE);
+        HAL_UART_TxCpltCallback(&huart7);
+    }
+}
+static void fixture_wire_rx(uint8_t value,uint32_t errors)
+{
+    if(uart7_regs.ISR&USART_ISR_RXNE_RXFNE)errors|=USART_ISR_ORE;
+    else uart7_regs.RDR=value;
+    uart7_regs.ISR|=USART_ISR_RXNE_RXFNE|errors;
+    uart7_irq_pending=true;
+    fixture_uart_dispatch();
+}
+#endif
 static void feed(const char *p)
 {
-    while(*p && rx_byte) { *rx_byte=(uint8_t)*p++;rx_byte=NULL;HAL_UART_RxCpltCallback(&huart7); }
+    while(*p && rx_byte) {
+#if SERVO_ROBOT_GEAR_ISOLATION
+        fixture_wire_rx((uint8_t)*p++,0U);
+#else
+        *rx_byte=(uint8_t)*p++;rx_byte=NULL;HAL_UART_RxCpltCallback(&huart7);
+#endif
+    }
 }
 #if SERVO_FASHIONSTAR_GRIPPER
 static unsigned checksum8(const uint8_t *bytes,unsigned size)
@@ -127,7 +229,16 @@ static void bus_step(void)
         slow_reply[0]=0;
     }
     if(!tx_pending||drop_tc||(drop_move_tc && strlen(tx)==15U && tx[9]=='T')||(int32_t)(tick-tx_due)<0)return;
-    tx_pending=false;HAL_UART_TxCpltCallback(&huart7);assert(receive_mode&&rx_byte);
+    tx_pending=false;
+#if SERVO_ROBOT_GEAR_ISOLATION
+    uart7_regs.ISR|=USART_ISR_TC;
+    uart7_irq_pending=true;
+    fixture_uart_dispatch();
+    if(!uart7_irq_enabled)return;
+#else
+    HAL_UART_TxCpltCallback(&huart7);
+#endif
+    assert(receive_mode&&rx_byte);
 #if SERVO_FASHIONSTAR_GRIPPER
     if ((uint8_t)tx[0]==0x12) { fashionstar_step((const uint8_t *)tx); return; }
     assert(strncmp(tx,"#005",4)!=0);
@@ -168,14 +279,24 @@ static void bus_step(void)
 static UsbSerialStatus usb={.session_id=1};
 static char usb_frame[1100],output[20000]; static unsigned usb_len,output_len;
 static uint32_t usb_due,usb_seq,done_seq; static bool usb_hold;
-void UsbSerial_GetStatus(UsbSerialStatus *out){*out=usb;out->tx_buffered=(uint16_t)usb_len;}
-UsbSerialResult UsbSerial_Send(const void *p,uint16_t n){(void)p;(void)n;return USB_SERIAL_BUSY;}
+static uint8_t usb_rx[USB_SERIAL_RX_CAPACITY];
+static uint16_t usb_rx_len;
+static unsigned motor_status_requests;
+void UsbSerial_GetStatus(UsbSerialStatus *out)
+{
+    *out=usb;
+    out->rx_buffered=usb_rx_len;
+    out->tx_buffered=(uint16_t)usb_len;
+}
+UsbSerialResult UsbSerial_Send(const void *p,uint16_t n){return UsbSerial_SendTracked(p,n,NULL);}
 UsbSerialResult UsbSerial_SendTracked(const void *p,uint16_t n,UsbSerialTxTicket *t)
 {
     if(!usb.ready)return USB_SERIAL_NOT_READY;
     if(usb_len)return USB_SERIAL_BUSY;
     assert(n&&n<sizeof(usb_frame));memcpy(usb_frame,p,n);usb_len=n;usb_due=tick+2;
-    t->session_id=usb.session_id;t->end_bytes=++usb_seq;return USB_SERIAL_OK;
+    ++usb_seq;
+    if(t){t->session_id=usb.session_id;t->end_bytes=usb_seq;}
+    return USB_SERIAL_OK;
 }
 UsbSerialTxState UsbSerial_GetTxState(const UsbSerialTxTicket *t)
 {return t->session_id!=usb.session_id?USB_TX_DISCONNECTED:(t->end_bytes<=done_seq?USB_TX_COMPLETE:USB_TX_PENDING);}
@@ -186,8 +307,23 @@ void UsbSerial_Process(void)
         usb_len=0;done_seq=usb_seq;
     }
 }
-uint16_t UsbSerial_Read(void *p,uint16_t n){(void)p;(void)n;return 0;}
-void MotorStatusUsb_Request(void){}
+uint16_t UsbSerial_Read(void *p,uint16_t n)
+{
+    if(!usb.ready || !usb_rx_len)return 0;
+    if(n>usb_rx_len)n=usb_rx_len;
+    memcpy(p,usb_rx,n);
+    usb_rx_len-=n;
+    memmove(usb_rx,usb_rx+n,usb_rx_len);
+    return n;
+}
+static inline void host_input(const char *s)
+{
+    const size_t length=strlen(s);
+    assert(length<=sizeof(usb_rx)-usb_rx_len);
+    memcpy(usb_rx+usb_rx_len,s,length);
+    usb_rx_len+=(uint16_t)length;
+}
+void MotorStatusUsb_Request(void){++motor_status_requests;}
 void MotorStatusUsb_Process(void){}
 bool MotorStatusUsb_Busy(void){return false;}
 static bool mecanum_mode;

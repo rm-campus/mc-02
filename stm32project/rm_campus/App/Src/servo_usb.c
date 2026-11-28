@@ -1,5 +1,5 @@
 #include "servo_usb.h"
-#if SERVO_USB_DEBUG_ENABLE
+#if SERVO_USB_DEBUG_ENABLE || SERVO_RX_TRACE_ENABLE
 #include "servo_app.h"
 #include "servo_rc.h"
 #include "flash_tasks.h"
@@ -9,6 +9,7 @@
 #include "task.h"
 #include <stdio.h>
 #include <string.h>
+#if SERVO_USB_DEBUG_ENABLE
 #define REPLIES 4U
 #define REPORT_SIZE 2048U
 static char replies[REPLIES][REPORT_SIZE];
@@ -18,6 +19,7 @@ static bool owned,pending,session_known;
 static uint32_t session;
 static uint32_t mode_ticket;
 static UsbSerialTxTicket ticket;
+#endif
 #if SERVO_RX_TRACE_ENABLE
 /* 已取的块一直保留到 USB 确认发送完成；断线后可凭 seq 识别重发。 */
 static ServoRxTraceBlock trace_block;
@@ -75,6 +77,7 @@ static bool send_trace(const UsbSerialStatus *usb)
     return trace_in_flight;
 }
 #endif
+#if SERVO_USB_DEBUG_ENABLE
 #if SERVO_JOG_TEST_ENABLE
 /* USB 任务独占 FIFO，队头的点动收到实测结果后才出队。 */
 #define JOG_QUEUE_SIZE 8U
@@ -375,4 +378,14 @@ void ServoUsb_Process(void)
     if(usb.ready && usb.session_id==session && UsbSerial_SendTracked(replies[tail]+offset,(uint16_t)chunk,&ticket)==USB_SERIAL_OK)pending=true;
     taskEXIT_CRITICAL();
 }
+#else
+/* 整机只有接收镜像这一个 USB 输出源，无需维护台架命令队列。 */
+void ServoUsb_Process(void)
+{
+    UsbSerialStatus usb;
+    check_trace_completion();
+    UsbSerial_GetStatus(&usb);
+    if (usb.ready) (void)send_trace(&usb);
+}
+#endif
 #endif

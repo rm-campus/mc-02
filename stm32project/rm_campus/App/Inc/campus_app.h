@@ -27,7 +27,7 @@ typedef struct {
     uint32_t run_id; /* 从全部停止到至少一台 RUNNING 递增，区分串口回传会话。 */
     CampusMotorWheelSnapshot wheel[4]; /* 按 ID1~4，单电机模式未选中的轮状态为 DISABLED。 */
     uint8_t active_mask, running_mask; /* bit0～3 对应 ID1～4：前者由模式选定，后者表示实际已启用。 */
-    bool mecanum_mode; /* 四轮模式 CH8 为 LOW。 */
+    bool mecanum_mode; /* 整机底盘档位，或四轮台架模式下 CH8 为 LOW。 */
     float common_target; /* 同速模式的 CH2 目标，rad/s。 */
 } CampusMotorDebugSnapshot;
 

@@ -1,11 +1,15 @@
 # rm_campus：达妙 MC02 校赛电控工程
 
-开发交接快照：**2026-11-25**。本目录是 STM32 固件工程根目录。
+## 新对话从这里开始
+
+`RobotControlFactoryGroups` 工作树版本用下档右横 CH1 增量控制 005，默认正杆合拢、负杆张开、回中保持。下档 CH3 空闲，底盘只在上档响应驱动和转向。五轴建立起点后按当前杆量限速运动，满杆默认 30°/s，电控限位 ±90°。换档定向停机，重入时限时读取实际位置。组 MOVE 半帧失败时丢弃待发目标，按正常节拍用最新杆量继续。本轮在本机验证。[原厂多轴动作组操作说明](ROBOT_FACTORY_GROUPS.md)
+
+MC02 最近一次确认烧录的是 **2026-11-29 06:25** 的 `RobotControlFactoryGroups`，夹爪用 CH3 控制，带单次 30° 限额。普通 `RobotControl` 的 04:22 旧版、300 ms 门槛和实发帧测试见历史交接。[25 Hz MOVE 专项交接](README_MOVE25.md) · [CLion 开发交接](README_HANDOFF.md)
 
 工程面向四轮麦克纳姆底盘与后续机械臂。主控为达妙 MC02（STM32H723VGT6），使用 HAL、
 FreeRTOS/CMSIS-RTOS2、CMake/Ninja 和 GNU Arm 工具链。
 
-## 当前默认固件：USB 舵机状态与 10° 点动
+## Debug / Release 台架固件：USB 舵机状态与 10° 点动
 
 `Debug` 和 `Release` 预设启用 `SERVO_STATUS_ONLY=ON`。默认调试产物为
 `build/Debug/rm_campus.elf`。上电只运行 USB CDC 和 UART7 舵机轮询两个应用任务。
@@ -30,19 +34,23 @@ ASCII 栏便于读指令；时间戳取自 MCU 接收中断。掉线或背压导
 ## 整机遥控固件
 
 用 `cmake --preset RobotControl` 和 `cmake --build --preset RobotControl` 构建，产物为
-`build/RobotControl/rm_campus_robot.elf`。此预设自动关闭 USB 舵机监测与点动并启用
-[ROBOT_CONTROL_ENABLE](App/Inc/robot_control_config.h)。`ServoId` 预设单独用于读号、改号。
-整机仅运行遥控、底盘、舵机总线、监测和状态任务，独占四轮和五舵机。USB 调试、Flash 日志及速度 IK 属于其他固件配置。
+`build/RobotControl/rm_campus_robot.elf`。分档整机默认通过 USB CDC 自动输出 UART7 收到的原始字节。
+连接妙板 USB 数据口，在串口助手用 ASCII 查看 `SERVO_RX` 行，无需发送命令。此预设丢弃电脑发来的数据。
+可将 [servo_config.h](App/Inc/servo_config.h) 中的 `SERVO_RX_TRACE_ENABLE` 设为 0 后重编译关闭监听。
+监听只复制接收数据，不会额外查询舵机。等待档或上档已取得夹爪基准后，UART7 没有收到字节时 USB 也不会产生新行。
+`ServoId` 预设单独用于读号、改号。Flash 日志及速度 IK 属于其他固件配置。
 
 需要边遥控边看舵机曲线时，使用 `RobotControlTelemetry` 构建预设，产物为
-`build/RobotControlTelemetry/rm_campus_robot_telemetry.elf`。它在同一套整机控制上增加只读 USB 回传，
-数据取自现有 UART7 反馈。烧录后用 MC02 的 USB 数据口连接电脑，运行 `python tools/servo_scope.py`
+`build/RobotControlTelemetry/rm_campus_robot_telemetry.elf`。它通过 USB 只读回传现有 UART7 反馈。
+烧录后用 MC02 的 USB 数据口连接电脑，运行 `python tools/servo_scope.py`
 （需 pyserial 和 Tkinter），选择板子的 USB 串口以及舵机 ID。也可在 VOFA+ 选择 FireWater。
 波形字段见 [USB 舵机波形](COMMUNICATION_PROTOCOL.md)。
 
 U25-M 替换夹爪 005 时选择 `RobotControlFashionStar` 预设，产物为
 `build/RobotControlFashionStar/rm_campus_robot_fs_gripper.elf`。此版保留 CH3 与 USB 005 通道，
 默认下档只测试新夹爪。共线、限位与空载步骤见 [U25-M 接入说明](SERVO_INTEGRATION.md)。
+
+下表为普通五轴 `RobotControl` 的映射。动作组预设使用自己的档位映射。[原厂多轴动作组操作说明](ROBOT_FACTORY_GROUPS.md#操作)
 
 | CH9 实体档位（默认读数） | CH2 左竖直 | CH4 左水平 | CH1 右水平 | CH3 右竖直 | LED |
 |---|---|---|---|---|---|
@@ -51,14 +59,26 @@ U25-M 替换夹爪 005 时选择 `RobotControlFashionStar` 预设，产物为
 | 下（−1） | ID1 腕俯仰 | ID4 腕滚转 | 车身原地转向 | ID5 夹爪闭合程度 | 青 |
 
 启动按真实 SBUS 新帧计数，至少 3 帧且首末相隔 50 ms。CH7/CH8 及回中操作不参与使能。
-切档立即撤销旧对象的运动，新档连续稳定 30 ms 后接管。遥控发生失控、丢帧或距有效帧达到
-100 ms 时撤销运动。等待/失联显示红色；每次链路就绪时，PB15/TIM12_CH2 的板载蜂鸣器短鸣约 100 ms。
+新档连续稳定 30 ms 后接管。遥控发生失控、丢帧或距有效帧达到 100 ms 时退出遥控控制。
+等待/失联显示红色。每次链路就绪时，PB15/TIM12_CH2 的板载蜂鸣器短鸣约 100 ms。
 底盘 CH2/CH4 平移和 CH1 自转默认各有 ±60 死区。CH1 可通过 `MECANUM_TURN_DEADBAND` 独立调整。
 全部底盘轴回中时，轮速参考和积分立即清零，保留零速比例制动。
 底盘仍有给定斜坡，作用于推杆和非零目标之间的变化。舵机关节沿用直接的摇杆映射。
 
-舵机运动或停止事务失败后，丢弃该轴旧目标并等待新的位置反馈，再从实测位置在原档接管。
-杆未回中时，位置恢复后会按当前杆位继续运动。舵机模式仍可查询，整机遥控不以模式回读作为接管条件。
+以下 UART7 档位规则仅适用于普通五轴 `RobotControl` 预设。中档只向 002/003 发帧，下档只向 001/004/005 发帧。
+等待和遥控失联时停止发起新的 UART7 发送。上档仅在夹爪基准尚未建立时查询 `#005PRAD!`，取得有效限内位置后保持发送静默。
+
+切档时立即清除控制器内全部关节的旧位置目标和速度指令，并撤销待发动作。切档不向旧组补发停止帧 `PDST`，
+舵机可能执行完已收到的动作。进入新档后，每一轴须先获得本档新的 `PRAD` 位置回读，才可发送运动命令。
+`RobotControlTelemetry` 和 `RobotControlFashionStar` 沿用 `a34010f` 的轮询和切档策略。
+
+普通分档 `RobotControl` 的关节目标每 20 ms 计算一次（50 Hz）。整数目标 P 变化时才发 MOVE，
+同一 ID 的两次 MOVE 至少相隔 40 ms（最高 25 Hz），帧内名义运动时间为 `T0040`。
+活动档内在线舵机的 `PRAD` 位置轮询目标仍为每台约 20 Hz（50 ms）。该预设的位置年龄门槛为 300 ms，
+达到门槛或连续 3 次位置查询失败即判离线。遥控失联门槛仍为 100 ms。
+
+舵机运动或停止事务失败后，丢弃该轴旧目标并等待新的位置反馈，再从实测位置在原档接管。同档健康轴可继续更新和发送目标。后台探测为健康轴预留回读时间；共享信号线持续被占用时，各轴仍会因位置过期暂停。
+增量轴恢复位置反馈后按当前杆位控制。整机接管以位置回读为准，模式回读不作为前置条件。
 步长按已知的 180° 位置模式换算，其余情况按 270° 换算。实际执行取决于舵机自身模式。
 ID3 肩关节的软件限位为 P834～P2166，在 270° 位置模式下对应 P1500 两侧各约 90°。
 整机从新鲜反馈接管，若 ID3 上电时已在限位外，先断电检查并调整到允许范围内。
@@ -70,10 +90,14 @@ ID3 肩关节的软件限位为 P834～P2166，在 270° 位置模式下对应 P
 `ROBOT_UPPER_MAX_YAW_DEG_S`、`ROBOT_LOWER_MAX_YAW_DEG_S`（初值 90、30 °/s）。
 轮半径 0.075 m。车体角速度是运动学指令，实际值还受轮胎打滑等影响。
 
-**夹爪。** 上电第一次有效位置回读作为零闭合基准。下档接管后的目标为
-`P_boot + abs(CH3)/660 × (P_closed − P_boot)`。离开下档时保留已发送的位置目标和扭矩，
-其他档忽略 CH3。再次进入下档要从当前杆位经过上次保持的闭合比例才能接管，正负两侧都有效。
-首次进入时基准为 0%；已在零位则下一次拨动即可操作。肩、肘和两个腕轴采用回中保持的增量控制。
+**夹爪。** 使用普通五轴 `RobotControl` 时，先将夹爪置于预期全开位置，再将 CH9 拨到上档。
+上档首次有效的限内位置回读作为本次上电的零闭合基准 `P_boot`。若启动时直接进入下档，
+005 先保持只读，直到在上档采到有效基准。两个腕轴照常控制。取得基准后，每次进入下档都用本档新回读的
+实测位置计算当前闭合比例。CH3 从正侧或负侧经过该比例后接管，目标为
+`P_boot + abs(CH3)/660 × (P_closed − P_boot)`。肩、肘和两个腕轴采用回中保持的增量控制。
+
+`RobotControlTelemetry` 以开机后首次有效位置回读为零闭合基准，首次下档进组按 0% 接管，再次进组按上次保持的闭合比例接管。
+离开下档时保留已发送的夹爪目标和扭矩。
 当前 `ROBOT_GRIPPER_CLOSED_P=2500` 取自设备表中的协议上限，方向及端点待实测。在拆开夹爪联动
 或确认机械行程后写入实测闭合值。仅凭协议上限无法判断实物是否已经闭合。CH9 上下档、各轴机械正向也需上板核对。
 
@@ -99,7 +123,7 @@ CAN 诊断和 LED 指示保留；反馈达到 100 ms 未更新时，仅对应电
 若已触发反馈离线等故障停机，恢复通信不自动重新使能；HAL 恢复失败则停止重试，诊断显示 FAILED。
 已实现 X 型麦轮平移、旋转混合与四轮速度闭环。轮位、安装方向和遥控轴正方向待实车标定。LED 绿色只表示通信在线。
 
-## CH9 舵机遥控（当前本机已启用）
+## 普通调试固件的 CH9 舵机遥控（当前本机已启用）
 
 SERVO_RC_ENABLE=1、SERVO_RC_TELEMETRY_ENABLE=1，配置位于 App/Inc/servo_config.h。
 CH9=+1 关闭舵机遥控；0 时 CH2/CH4/CH1 分别控制 ID1/2/3；-1 时 CH2/CH4 控制 ID4/5。
