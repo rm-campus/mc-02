@@ -4,7 +4,6 @@
 #if ROBOT_FACTORY_GROUPS
 #include "robot_group_switch.h"
 #include "zp_servo.h"
-#include <math.h>
 #include <string.h>
 
 enum {
@@ -27,7 +26,8 @@ typedef struct {
 
 /* 方向、速度和换算角度表均按总线 ID 排列。 */
 static const Axis axes[SERVO_COUNT] = {SERVO_RC_AXIS_TABLE};
-static const float spans[SERVO_COUNT] = ROBOT_GROUP_SPAN_DEG_BY_ID;
+static const float spans[] = ROBOT_GROUP_SPAN_DEG_BY_ID;
+_Static_assert(sizeof(spans) / sizeof(spans[0]) == SERVO_COUNT, "Configure spans for four arm axes and one gripper");
 static const char group_prefix[] = "{G0000";
 
 /* 只由 ServoBusTask 访问。回读可更新运动参考，只有完整 MOVE 更新末次发送记录。 */
@@ -36,7 +36,9 @@ static struct {
     uint16_t sent[SERVO_COUNT];
     uint32_t last_update_ms, last_tx_ms, last_tx_failure_ms, retry_delay_ms, generation;
     RobotMode mode;
-    bool ready, has_tx;
+    int8_t gripper_switch;
+    uint16_t gripper_goal;
+    bool ready, has_tx, gripper_tx_uncertain;
 } state;
 
 static float clamp(float value, float lower, float upper)
@@ -54,14 +56,22 @@ static uint16_t pulses_for_angle(unsigned id, unsigned degrees)
     return (uint16_t)clamp(pulses, 0.0f, ROBOT_GROUP_BOOT_P - POSITION_MIN_P);
 }
 
+static unsigned limit_degrees(unsigned id, int direction)
+{
+    if (id == GRIPPER_ID && direction == ROBOT_GRIPPER_SWITCH_DOWN_P_SIGN &&
+        ROBOT_GRIPPER_SWITCH_DOWN_DEG > ROBOT_GROUP_LIMIT_DEG)
+        return ROBOT_GRIPPER_SWITCH_DOWN_DEG;
+    return ROBOT_GROUP_LIMIT_DEG;
+}
+
 uint16_t RobotFactoryGroups_MinP(unsigned id)
 {
-    return ROBOT_GROUP_BOOT_P - pulses_for_angle(id, ROBOT_GROUP_LIMIT_DEG);
+    return ROBOT_GROUP_BOOT_P - pulses_for_angle(id, limit_degrees(id, -1));
 }
 
 uint16_t RobotFactoryGroups_MaxP(unsigned id)
 {
-    return ROBOT_GROUP_BOOT_P + pulses_for_angle(id, ROBOT_GROUP_LIMIT_DEG);
+    return ROBOT_GROUP_BOOT_P + pulses_for_angle(id, limit_degrees(id, +1));
 }
 
 static void seed_axis(unsigned axis, uint16_t position)
@@ -79,6 +89,7 @@ void RobotFactoryGroups_Reset(void)
 {
     /* 上电基准仅在实际舵机都预置在该位置时成立。 */
     memset(&state, 0, sizeof(state));
+    state.gripper_goal = ROBOT_GROUP_BOOT_P;
     for (unsigned axis = 0; axis < SERVO_COUNT; ++axis) {
         state.sent[axis] = ROBOT_GROUP_BOOT_P;
         seed_axis(axis, ROBOT_GROUP_BOOT_P);
@@ -86,20 +97,21 @@ void RobotFactoryGroups_Reset(void)
     RobotGroupSwitch_Reset();
 }
 
-/* 正增量趋向闭合端，负增量趋向全开端。读位在开闭区间外时只允许逐步向内。 */
-static float gripper_target(const AxisMotion *motion, int stick, float step, uint16_t minimum, uint16_t maximum)
+/* CH10 选择最终端点。只在端点改变时鸣叫，重发不产生新事件。 */
+static void select_gripper_target(int8_t switch_d)
 {
-    const float open = ROBOT_GROUP_BOOT_P;
-    const float closed = clamp(ROBOT_GRIPPER_CLOSED_P, minimum, maximum);
-    if (ROBOT_GRIPPER_CLOSED_P == 0U || closed == open) return motion->position;
-    const float lower = fminf(open, closed);
-    const float upper = fmaxf(open, closed);
-    if (closed < open) stick = -stick;
-    /* 回中或朝越界方向推杆时，撤销尚未发送的半个周期位移，即使此刻正好允许发帧。 */
-    if (stick == 0 || (stick < 0 && motion->position <= lower) || (stick > 0 && motion->position >= upper))
-        return motion->position;
-    return clamp(motion->target + (float)stick * (step / RC_FULL_STICK),
-                 fminf(motion->target, lower), fmaxf(motion->target, upper));
+    if (switch_d == state.gripper_switch) return;
+    state.gripper_switch = switch_d;
+    int goal = ROBOT_GROUP_BOOT_P;
+    if (switch_d == FXI6X_LOW) {
+        goal += ROBOT_GRIPPER_SWITCH_DOWN_P_SIGN * (int)pulses_for_angle(GRIPPER_ID, ROBOT_GRIPPER_SWITCH_DOWN_DEG);
+    } else if (switch_d != FXI6X_HIGH) {
+        return;
+    }
+    if (goal != state.gripper_goal) {
+        state.gripper_goal = (uint16_t)goal;
+        RobotFactoryGroups_NotifyGripperTarget();
+    }
 }
 
 void RobotFactoryGroups_Process(uint32_t now, RobotFactoryGroups_Commit commit)
@@ -109,10 +121,13 @@ void RobotFactoryGroups_Process(uint32_t now, RobotFactoryGroups_Commit commit)
         state.generation = control.generation;
         state.mode = control.mode;
         state.ready = control.ready;
-        for (unsigned axis = 0; axis < SERVO_COUNT; ++axis)
-            seed_axis(axis, state.motion[axis].position);
+        for (unsigned axis = 0; axis < SERVO_COUNT; ++axis) {
+            if (axis != GRIPPER_ID - 1U || !control.ready)
+                seed_axis(axis, state.motion[axis].position);
+        }
         state.last_update_ms = now;
     }
+    if (control.ready && control.mode != ROBOT_WAIT) select_gripper_target(control.rc.switch_d);
 
     uint16_t seed_p[SERVO_COUNT];
     uint8_t seed_mask = 0U;
@@ -121,8 +136,8 @@ void RobotFactoryGroups_Process(uint32_t now, RobotFactoryGroups_Commit commit)
         if (!(seed_mask & (1U << axis))) continue;
         seed_axis(axis, seed_p[axis]);
     }
-    /* 换档停止和读位期间的时间不计入首步位移。 */
-    if (seed_mask) state.last_update_ms = now;
+    /* STOP/PRAD 占线时暂停积分；切回只有 005 的上档也不补算这段时间。 */
+    if (seed_mask || !active) state.last_update_ms = now;
     if (!active || !control.ready || !commit) return;
 
     const uint32_t elapsed = now - state.last_update_ms;
@@ -144,29 +159,33 @@ void RobotFactoryGroups_Process(uint32_t now, RobotFactoryGroups_Commit commit)
     for (unsigned axis = 0; axis < SERVO_COUNT; ++axis) {
         const unsigned id = axis + 1U;
         const uint8_t bit = (uint8_t)(1U << axis);
-        if (!(active & bit) ||
-            !(spans[axis] > 0.0f) || !(axes[axis].speed_deg_s > 0.0f)) continue;
+        if (!(active & bit) || !(spans[axis] > 0.0f)) continue;
         AxisMotion *motion = &state.motion[axis];
         const uint16_t minimum = RobotFactoryGroups_MinP(id);
         const uint16_t maximum = RobotFactoryGroups_MaxP(id);
         if (motion->position < minimum || motion->position > maximum) continue;
 
-        const float step = update ? axes[axis].speed_deg_s * ((float)step_ms * 0.001f) *
-                                    ((POSITION_MAX_P - POSITION_MIN_P) / spans[axis]) : 0.0f;
+        unsigned move_ms = SERVO_MOVE_INTERVAL_MS;
         if (id == GRIPPER_ID) {
-            motion->target = gripper_target(motion, control.rc.rocker_r_h * axes[axis].direction,
-                                            step, minimum, maximum);
-        } else if (update) {
-            const int stick = id == 1U || id == 3U ? control.rc.rocker_l_v : control.rc.rocker_l_h;
-            const float delta = (float)stick * (float)axes[axis].direction * (step / RC_FULL_STICK);
-            motion->target = clamp(motion->target + delta, minimum, maximum);
+            if (state.gripper_switch != FXI6X_HIGH && state.gripper_switch != FXI6X_LOW) continue;
+            /* 原厂位置协议 T0000：一条命令直达选定端点，不经过速度积分。 */
+            pulses[axis] = state.gripper_goal;
+            move_ms = 0U;
+        } else {
+            if (!(axes[axis].speed_deg_s > 0.0f)) continue;
+            if (update) {
+                const float step = axes[axis].speed_deg_s * ((float)step_ms * 0.001f) *
+                                   ((POSITION_MAX_P - POSITION_MIN_P) / spans[axis]);
+                const int stick = id == 1U || id == 3U ? control.rc.rocker_l_v : control.rc.rocker_l_h;
+                const float delta = (float)stick * (float)axes[axis].direction * (step / RC_FULL_STICK);
+                motion->target = clamp(motion->target + delta, minimum, maximum);
+            }
+            pulses[axis] = (uint16_t)(motion->target + 0.5f);
         }
         if (!may_send) continue;
-
-        pulses[axis] = (uint16_t)(motion->target + 0.5f);
-        if (pulses[axis] == motion->position) continue;
+        if (pulses[axis] == motion->position && !(id == GRIPPER_ID && state.gripper_tx_uncertain)) continue;
         const size_t appended = Zp_Build(frame + length, sizeof(frame) - length, ZP_MOVE,
-                                        id, pulses[axis], SERVO_MOVE_INTERVAL_MS);
+                                        id, pulses[axis], move_ms);
         if (appended == 0U) return;
         length += appended;
         changed |= bit;
@@ -188,12 +207,15 @@ void RobotFactoryGroups_Process(uint32_t now, RobotFactoryGroups_Commit commit)
         state.last_tx_ms = started_ms;
     }
     if (result != ROBOT_FACTORY_GROUPS_TX_OK) {
+        /* 残帧可能已经改变夹爪指令。下一次发送最新端点，即使它恰好等于旧缓存。 */
+        if (started && (changed & (1U << (GRIPPER_ID - 1U)))) state.gripper_tx_uncertain = true;
         /* 半帧也占本次发送时隙。丢弃目标，到下一时隙再用最新杆量走一步。 */
         state.retry_delay_ms = started ? SERVO_MOVE_INTERVAL_MS : SERVO_RC_PERIOD_MS;
         state.last_tx_failure_ms = started_ms;
         discard_pending(started_ms);
         return;
     }
+    if (changed & (1U << (GRIPPER_ID - 1U))) state.gripper_tx_uncertain = false;
     for (unsigned axis = 0; axis < SERVO_COUNT; ++axis) {
         if (!(changed & (1U << axis))) continue;
         state.motion[axis].position = state.sent[axis] = pulses[axis];

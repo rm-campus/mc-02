@@ -45,7 +45,7 @@
 #define SERVO_RC_TIMEOUT_MS 100U
 #define SERVO_RC_MAX_PERIOD_MS 50U
 /* ID1..5 的摇杆正向对应 P 增加(+1)或减小(-1)，最大协议角速度 deg/s。
- * 不增加底盘 yaw 舵机。各设备的位置范围见下表。 */
+ * 原厂动作组预设的 005 由 CH10 直接发送位置端点，跳过本表第五项的方向和速度。 */
 #define SERVO_RC_AXIS_TABLE \
     {1, 30.0f}, {1, 30.0f}, {1, 30.0f}, {1, 30.0f}, {1, 30.0f}
 #define SERVO_COUNT 5U
@@ -58,13 +58,36 @@
 #endif
 /* 初次接管按上电姿态估计；实际关节须对齐此位置。 */
 #define ROBOT_GROUP_BOOT_P 1500U
-/* 五轴相对于协议零位的单侧电控限位，单位为度。 */
+/* 基本单侧电控限位；仅 005 的下拨目标侧可随配置扩大。 */
 #define ROBOT_GROUP_LIMIT_DEG   90U
-/* 本预设不查询模式，按 ID 001～005 填实际跨度：PMOD1/2 为 270°，PMOD3/4 为 180°。
- * SERVO_RC_AXIS_TABLE 第五项方向为 +1 时，CH1 正杆朝配置的闭合端移动；-1 反向。 */
-#ifndef ROBOT_GROUP_SPAN_DEG_BY_ID
-#define ROBOT_GROUP_SPAN_DEG_BY_ID {270.0f, 270.0f, 270.0f, 270.0f, 270.0f}
+/* CH10 上拨固定回 P1500；下拨选择相对零位的角度（整度）及 P 方向。
+ * 正对输出轴时，模式 1 逆时针对应 P 减小。实物方向相反时只改 SIGN。 */
+#ifndef ROBOT_GRIPPER_SWITCH_DOWN_DEG
+#define ROBOT_GRIPPER_SWITCH_DOWN_DEG 95U 
 #endif
+#ifndef ROBOT_GRIPPER_SWITCH_DOWN_P_SIGN
+#define ROBOT_GRIPPER_SWITCH_DOWN_P_SIGN (1)
+#endif
+/* 不自动查询模式。PMOD1/2 对应 270°，PMOD3/4 对应 180°。 */
+#ifndef ROBOT_GRIPPER_SPAN_DEG
+#define ROBOT_GRIPPER_SPAN_DEG 270U
+#endif
+#if ROBOT_GRIPPER_SWITCH_DOWN_P_SIGN != -1 && ROBOT_GRIPPER_SWITCH_DOWN_P_SIGN != 1
+#error "ROBOT_GRIPPER_SWITCH_DOWN_P_SIGN must be -1 or +1"
+#endif
+#if ROBOT_GRIPPER_SPAN_DEG != 180 && ROBOT_GRIPPER_SPAN_DEG != 270
+#error "ROBOT_GRIPPER_SPAN_DEG must be 180 or 270 degrees"
+#endif
+#if ROBOT_GRIPPER_SWITCH_DOWN_DEG < 0 || ROBOT_GRIPPER_SWITCH_DOWN_DEG > ROBOT_GRIPPER_SPAN_DEG / 2
+#error "ROBOT_GRIPPER_SWITCH_DOWN_DEG exceeds the travel available from the center"
+#endif
+#ifndef ROBOT_GROUP_ARM_SPANS_DEG
+#define ROBOT_GROUP_ARM_SPANS_DEG 270.0f, 270.0f, 270.0f, 270.0f
+#endif
+#ifdef ROBOT_GROUP_SPAN_DEG_BY_ID
+#error "Configure axes 001-004 with ROBOT_GROUP_ARM_SPANS_DEG and axis 005 with ROBOT_GRIPPER_SPAN_DEG"
+#endif
+#define ROBOT_GROUP_SPAN_DEG_BY_ID {ROBOT_GROUP_ARM_SPANS_DEG, ROBOT_GRIPPER_SPAN_DEG}
 #endif
 /* 使用逐轴查询/监听的分档预设；纯发送预设有独立的档位门控。 */
 #define SERVO_ROBOT_GEAR_ISOLATION (ROBOT_CONTROL_ENABLE && !ROBOT_SERVO_TELEMETRY_ENABLE && !SERVO_FASHIONSTAR_GRIPPER && !ROBOT_FACTORY_GROUPS)

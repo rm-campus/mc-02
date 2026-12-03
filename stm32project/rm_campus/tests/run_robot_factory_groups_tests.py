@@ -102,7 +102,8 @@ SOURCES = (
 )
 
 CASES = (
-    "continuous", "direct_entry", "cadence", "limits", "gripper", "gripper_outside", "switch_success",
+    "continuous", "direct_entry", "cadence", "limits", "gripper", "gripper_read_limits",
+    "gripper_across_gears", "gripper_notifications", "gripper_prefirst_fault", "switch_success",
     "switch_fallback", "scan_deadline", "all_missing", "fallback_history", "rapid_switch",
     "failsafe", "busy", "preemption",
     "uart_fault", "tx_complete", "fault_switch", "tick_wrap",
@@ -127,15 +128,24 @@ def main():
             "-DROBOT_CONTROL_ENABLE=1", "-DROBOT_FACTORY_GROUPS=1",
             "-I", str(directory), "-I", "App/Inc", "-I", "Bsp/Inc",
         ]
+        span180 = ["-DROBOT_GRIPPER_SPAN_DEG=180U",
+                   "-DROBOT_GROUP_ARM_SPANS_DEG=180.0f,180.0f,180.0f,180.0f"]
+        nominal_grip = ["-DROBOT_GRIPPER_SPAN_DEG=270U", "-DROBOT_GRIPPER_SWITCH_DOWN_DEG=95U"]
+        gripper_cases = (
+            "continuous", "limits", "gripper", "gripper_read_limits",
+            "gripper_across_gears", "gripper_notifications",
+        )
         profiles = (
             ("default", [], CASES),
-            ("span180", ["-DROBOT_GROUP_SPAN_DEG_BY_ID={180.0f,180.0f,180.0f,180.0f,180.0f}"],
-             ("continuous", "limits", "gripper")),
-            ("reverse-grip", ["-DROBOT_GRIPPER_CLOSED_P=1000U"],
-             ("continuous", "limits", "gripper", "gripper_outside")),
-            ("short-stroke", ["-DROBOT_GRIPPER_CLOSED_P=2000U"], ("gripper_outside",)),
-            ("disabled-grip", ["-DROBOT_GRIPPER_CLOSED_P=0U"], ("gripper_disabled",)),
-            ("zero-stroke", ["-DROBOT_GRIPPER_CLOSED_P=1500U"], ("gripper_disabled",)),
+            ("span180", [*span180, "-DROBOT_GRIPPER_SWITCH_DOWN_DEG=90U"], gripper_cases),
+            ("positive-grip", [*nominal_grip, "-DROBOT_GRIPPER_SWITCH_DOWN_P_SIGN=1",
+                               "-DTEST_EXPECTED_GRIPPER_DOWN_P=2203U"], ("limits",)),
+            ("negative-grip", [*nominal_grip, "-DROBOT_GRIPPER_SWITCH_DOWN_P_SIGN=-1",
+                               "-DTEST_EXPECTED_GRIPPER_DOWN_P=797U"],
+             (*gripper_cases, "uart_fault", "fault_switch")),
+            ("short-stroke", ["-DROBOT_GRIPPER_SWITCH_DOWN_DEG=60U"],
+             ("limits", "gripper_read_limits")),
+            ("zero-stroke", ["-DROBOT_GRIPPER_SWITCH_DOWN_DEG=0U"], ("gripper_same_target",)),
         )
         for name, flags, cases in profiles:
             executable = directory / f"{name}.exe"
@@ -145,6 +155,21 @@ def main():
             )
             for case in cases:
                 subprocess.run([str(executable), case], check=True, timeout=20)
+
+        invalid_profiles = (
+            ("180-degree servo with 95-degree target", [*span180, "-DROBOT_GRIPPER_SWITCH_DOWN_DEG=95U"],
+             "ROBOT_GRIPPER_SWITCH_DOWN_DEG"),
+            ("zero pulse direction", ["-DROBOT_GRIPPER_SWITCH_DOWN_P_SIGN=0"],
+             "ROBOT_GRIPPER_SWITCH_DOWN_P_SIGN"),
+        )
+        for name, flags, expected in invalid_profiles:
+            result = subprocess.run(
+                [*base, *flags, "-fsyntax-only", "App/Src/robot_factory_groups.c"],
+                cwd=root, capture_output=True, text=True, timeout=30,
+            )
+            if result.returncode == 0 or expected not in result.stderr:
+                raise RuntimeError(f"Expected {expected} compiler error for {name}\n{result.stderr}")
+            print(f"PASS: RobotControlFactoryGroups rejects {name}")
 
 
 if __name__ == "__main__":

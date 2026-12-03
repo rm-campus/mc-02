@@ -13,6 +13,9 @@
 #undef Led_SetRGB
 #undef HAL_FDCAN_GetRxMessage
 #include "robot_control.h"
+#if ROBOT_FACTORY_GROUPS
+#include "robot_factory_groups.h"
+#endif
 
 static void frames(void)
 {
@@ -97,6 +100,7 @@ static bool tone;
 static unsigned beeps;
 void Buzzer_Set(bool enabled)
 {
+    assert(!depth);
     tone=enabled;
     if(enabled)++beeps;
 }
@@ -109,8 +113,47 @@ bool Led_SetRGB(uint8_t r,uint8_t g,uint8_t b)
     if(s.mode==ROBOT_WRIST)assert(!r && g && b);
     return true;
 }
+
+#if ROBOT_FACTORY_GROUPS
+static bool factory_buzzer_scenario;
+
+static void factory_buzzer_inputs(void)
+{
+    if (now == 350 || now == 580) Fxi6x_OnStreamBreak();
+    if (now < 350 || (now >= 500 && now < 580) || now >= 660) {
+        const Fxi6x_Data rc = {
+            .valid = true, .received = true, .last_valid_ms = now, .frame_count = now + 1U,
+            .switch_c = ROBOT_SWITCH_DOWN
+        };
+        Fxi6x_OnFrame(&rc);
+    }
+    const unsigned previous_beeps = beeps;
+    if (now == 70 || now == 330) RobotFactoryGroups_NotifyGripperTarget();
+    if (now == 70) RobotFactoryGroups_NotifyGripperTarget();
+    assert(beeps == previous_beeps && !depth);
+}
+
+static void check_factory_buzzer(void)
+{
+    const bool ready_tone = (now >= 50 && now < 150) || (now >= 550 && now < 580) ||
+                            (now >= 710 && now < 810);
+    const bool gripper_tone = (now >= 190 && now < 270) || (now >= 310 && now < 390) ||
+                              (now >= 850 && now < 930);
+    assert(tone == (ready_tone || gripper_tone));
+}
+#endif
+
 int32_t osDelay(uint32_t n)
 {
+#if ROBOT_FACTORY_GROUPS
+    if (factory_buzzer_scenario) {
+        check_factory_buzzer();
+        now += n;
+        if (now >= 960) longjmp(done, 1);
+        factory_buzzer_inputs();
+        return 0;
+    }
+#endif
     if(now>=50 && now<150)assert(tone);
     if(now>=150)assert(!tone);
     now+=n;
@@ -126,6 +169,15 @@ int main(void)
     now=0; Fxi6x_OnStreamBreak(); frames();
     if(!setjmp(done))Campus_StatusTask(NULL);
     assert(beeps==1 && !tone && !depth);
+#if ROBOT_FACTORY_GROUPS
+    factory_buzzer_scenario = true;
+    now = beeps = 0;
+    Fxi6x_OnStreamBreak();
+    factory_buzzer_inputs();
+    if (!setjmp(done)) Campus_StatusTask(NULL);
+    assert(beeps == 6 && !tone && !depth);
+    puts("PASS: queued gripper tones keep a gap and preserve ready-tone priority and link-loss cancellation");
+#endif
     puts(ROBOT_FACTORY_GROUPS ?
          "PASS: factory groups drive and turn in upper gear, zero current in wrist gear with moving wheels" :
          "PASS: standard robot upper drive and wrist turn/braking, 100 ms RC loss, mode LEDs and buzzer");

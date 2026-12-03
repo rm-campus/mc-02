@@ -76,7 +76,8 @@
 #ifndef ROBOT_TRACK_M
 #define ROBOT_TRACK_M 0.0f
 #endif
-/* 暂按现有 ID5 协议上限试配，尚未验证闭合方向/机械端点；标定后填实测 P。
+/* 普通整机夹爪闭合端（原厂动作组的 CH10 使用 servo_config.h 中的独立角度和方向）。
+ * 暂按 ID5 协议上限试配，标定后填实测 P。
  * 可置 0 单独停用夹爪控制。该值绝不用于改写舵机的内部参数。 */
 #ifndef ROBOT_GRIPPER_CLOSED_P
 #define ROBOT_GRIPPER_CLOSED_P 2500U

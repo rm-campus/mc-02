@@ -13,6 +13,9 @@
 #include "robot_control.h"
 #include "buzzer.h"
 #endif
+#if ROBOT_FACTORY_GROUPS
+#include "robot_factory_groups.h"
+#endif
 #include "cmsis_os2.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -370,8 +373,65 @@ void Campus_MonitorTask(void *argument)
     }
 }
 
+#if ROBOT_FACTORY_GROUPS
+typedef enum {
+    BUZZER_IDLE, BUZZER_READY, BUZZER_GRIPPER, BUZZER_GAP
+} StatusBuzzerPhase;
+
+typedef struct {
+    StatusBuzzerPhase phase;
+    uint32_t changed_ms, ready_count;
+} StatusBuzzer;
+
+static uint32_t s_gripper_beeps;
+
+void RobotFactoryGroups_NotifyGripperTarget(void)
+{
+    taskENTER_CRITICAL();
+    if (s_gripper_beeps < UINT32_MAX) ++s_gripper_beeps;
+    taskEXIT_CRITICAL();
+}
+
+static bool take_gripper_beep(void)
+{
+    taskENTER_CRITICAL();
+    const bool queued = s_gripper_beeps != 0U;
+    if (queued) --s_gripper_beeps;
+    taskEXIT_CRITICAL();
+    return queued;
+}
+
+static void status_buzzer_step(StatusBuzzer *buzzer, uint32_t now, const RobotControlState *robot)
+{
+    const uint32_t elapsed = now - buzzer->changed_ms;
+
+    if (buzzer->phase == BUZZER_READY || buzzer->phase == BUZZER_GRIPPER) {
+        /* 就绪音可被失联打断。已开始的夹爪音确认的是先前的目标变更。 */
+        const bool ready_tone = buzzer->phase == BUZZER_READY;
+        if (elapsed < (ready_tone ? 100U : 80U) && (!ready_tone || robot->ready)) return;
+        Buzzer_Set(false);
+        buzzer->phase = BUZZER_GAP;
+        buzzer->changed_ms = now;
+        return;
+    }
+    /* 留出静音间隔，使连续的提示音可区分。失联后等待链路恢复再取下一条事件。 */
+    if (buzzer->phase == BUZZER_GAP && elapsed >= 40U) buzzer->phase = BUZZER_IDLE;
+    if (!robot->ready || buzzer->phase != BUZZER_IDLE) return;
+    if (buzzer->ready_count != robot->ready_count) {
+        buzzer->ready_count = robot->ready_count;
+        buzzer->phase = BUZZER_READY;
+    } else if (take_gripper_beep()) {
+        buzzer->phase = BUZZER_GRIPPER;
+    } else {
+        return;
+    }
+    buzzer->changed_ms = now;
+    Buzzer_Set(true);
+}
+#endif
+
 /**
- * @brief 单独管理板载 RGB LED，避免多个任务同时使用静态发送缓冲区。
+ * @brief 单独管理板载 RGB LED 和蜂鸣器，避免其他任务访问其外设。
  * 状态优先级：CAN 故障（紫）> 遥控无效（红）> 电机不齐（黄）> 全在线（绿）。
  * @note 绿色仅表示通信在线，不表示调试器已启用。LED 发送失败目前未上报。
  */
@@ -380,11 +440,18 @@ void Campus_StatusTask(void *argument)
     (void)argument;
     (void)Led_Init();
 #if ROBOT_CONTROL_ENABLE
+#if ROBOT_FACTORY_GROUPS
+    StatusBuzzer buzzer = {0};
+#else
     uint32_t ready_count = 0, beep_start = 0;
     bool beeping = false;
+#endif
     for (;;) {
         uint32_t now = HAL_GetTick();
         RobotControlState s = RobotControl_Get(now);
+#if ROBOT_FACTORY_GROUPS
+        status_buzzer_step(&buzzer, now, &s);
+#else
         if (s.ready && ready_count != s.ready_count) {
             ready_count = s.ready_count;
             Buzzer_Set(true);
@@ -395,6 +462,7 @@ void Campus_StatusTask(void *argument)
             Buzzer_Set(false);
             beeping = false;
         }
+#endif
         switch (s.mode) {
         case ROBOT_DRIVE: (void)Led_SetRGB(0, 20, 0); break;
         case ROBOT_ARM: (void)Led_SetRGB(0, 0, 20); break;

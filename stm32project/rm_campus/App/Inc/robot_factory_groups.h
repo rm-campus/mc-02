@@ -20,6 +20,8 @@ uint16_t RobotFactoryGroups_MaxP(unsigned id);
 
 /* 仅 ServoBusTask 在启动时初始化；初始位置为假定基准，初始化不发送。 */
 void RobotFactoryGroups_Reset(void);
+/* 夹爪选择了不同的端点：交给状态任务短鸣一次。 */
+void RobotFactoryGroups_NotifyGripperTarget(void);
 void RobotFactoryGroups_Process(uint32_t now, RobotFactoryGroups_Commit commit);
 
 #endif

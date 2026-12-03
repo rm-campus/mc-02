@@ -197,7 +197,8 @@ RobotFactoryGroups_TxResult RobotGroupUart_Commit(const char *frame, uint16_t le
                                                 RobotMode mode, uint32_t generation,
                                                 uint32_t *started_ms)
 {
-    if (!frame || !length || !started_ms || (mode != ROBOT_ARM && mode != ROBOT_WRIST))
+    if (!frame || !length || !started_ms ||
+        (mode != ROBOT_DRIVE && mode != ROBOT_ARM && mode != ROBOT_WRIST))
         return ROBOT_FACTORY_GROUPS_TX_SKIPPED;
     return send(frame, length, mode, generation, false, false, 0U, started_ms, NULL);
 }

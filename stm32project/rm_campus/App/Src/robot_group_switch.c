@@ -34,8 +34,10 @@ static uint8_t axis_bit(unsigned axis)
 
 uint8_t RobotGroupSwitch_Mask(RobotMode mode)
 {
-    if (mode == ROBOT_ARM) return axis_bit(1U) | axis_bit(2U);
-    if (mode == ROBOT_WRIST) return axis_bit(0U) | axis_bit(3U) | axis_bit(4U);
+    const uint8_t gripper = axis_bit(4U); /* 005 共用于三个遥控档。 */
+    if (mode == ROBOT_DRIVE) return gripper;
+    if (mode == ROBOT_ARM) return axis_bit(1U) | axis_bit(2U) | gripper;
+    if (mode == ROBOT_WRIST) return axis_bit(0U) | axis_bit(3U) | gripper;
     return 0U;
 }
 
@@ -157,10 +159,11 @@ uint8_t RobotGroupSwitch_Process(uint32_t now, const RobotControlState *control,
     }
     if (!control->ready || control->mode == ROBOT_WAIT) return 0U;
 
+    const uint8_t selected = RobotGroupSwitch_Mask(control->mode);
     if (control->mode != state.mode) {
         /* 消抖确认变成另一档才停旧档；快速拨回也要完成已锁存的停止。 */
-        state.stop_pending |= state.active;
-        state.active = 0U;
+        state.stop_pending |= state.active & (uint8_t)~selected;
+        state.active &= selected;
         state.mode = control->mode;
     }
     if (!finish_slot(now)) return 0U;
@@ -173,12 +176,13 @@ uint8_t RobotGroupSwitch_Process(uint32_t now, const RobotControlState *control,
         return 0U;
     }
 
-    const uint8_t selected = RobotGroupSwitch_Mask(state.mode);
-    if (!selected || state.active) return state.active;
+    /* 只给新入档的轴建基准，跨档共用的 005 继续沿用当前位置参考。 */
+    const uint8_t entering = selected & (uint8_t)~state.active;
+    if (!entering) return state.active;
     if (!state.scanning) {
         state.scanning = true;
         state.scan_since = now;
-        state.query_mask = selected & state.seen;
+        state.query_mask = entering & state.seen;
         state.query_valid = state.next_axis = 0U;
         memset(state.attempts, 0, sizeof(state.attempts));
     }
@@ -196,11 +200,12 @@ uint8_t RobotGroupSwitch_Process(uint32_t now, const RobotControlState *control,
 
     for (unsigned axis = 0U; axis < SERVO_COUNT; ++axis) {
         const uint8_t bit = axis_bit(axis);
-        if (!(selected & bit)) continue;
+        if (!(entering & bit)) continue;
         seed_p[axis] = !(state.seen & bit) ? ROBOT_GROUP_BOOT_P :
                        (state.query_valid & bit) ? state.measured[axis] : last_sent[axis];
     }
-    state.active = *seed_mask = selected;
+    *seed_mask = entering;
+    state.active = selected;
     state.seen |= selected;
     return state.active;
 }

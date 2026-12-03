@@ -9,7 +9,9 @@
 
 #define AXIS(id) (1U << ((id) - 1U))
 #define MIDDLE_AXES (AXIS(2) | AXIS(3))
-#define LOWER_AXES (AXIS(1) | AXIS(4) | AXIS(5))
+#define LOWER_ARMS (AXIS(1) | AXIS(4))
+#define GRIPPER_AXIS AXIS(5)
+#define LOWER_AXES (LOWER_ARMS | GRIPPER_AXIS)
 #define FULL_STICK 660
 #define FIRST_MOVE_LIMIT_MS 40U
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -41,16 +43,16 @@ SCB_Type *SCB = &scb;
 static uint8_t *sbus_dma;
 static unsigned dma_size, dma_pos;
 static struct {
-    int l_v, l_h, r_v, r_h, gear;
+    int l_v, l_h, r_v, r_h, gear, gripper;
     uint8_t flags;
 } rc;
 static uint32_t tick = 1000U, irq_mask, last_sbus_ms;
 static unsigned critical_depth, tx_flushes, tx_aborts, stalled_reads, cut_after, tx_attempts, tc_delay_ms;
-static unsigned received_bytes, uart_errors;
+static unsigned received_bytes, uart_errors, gripper_notifications;
 static bool irq_enabled, hold_txe, hal_busy, preempt_before_start, preempt_after_start;
 static Frame frames[768], *transmitting;
 static unsigned frame_count;
-static Reply answers[5][3];
+static Reply answers[5][4];
 static unsigned queries[5];
 static PendingReply pending[12];
 static bool stop_ack;
@@ -72,6 +74,7 @@ static void publish(void)
     channels[2] = channel_raw(rc.r_v);
     channels[3] = channel_raw(rc.l_h);
     channels[8] = rc.gear == ROBOT_SWITCH_UP ? 240U : (rc.gear == ROBOT_SWITCH_DOWN ? 1807U : 1024U);
+    channels[9] = rc.gripper == FXI6X_HIGH ? 240U : (rc.gripper == FXI6X_LOW ? 1807U : 1024U);
     uint8_t bytes[25] = {0x0FU};
     bytes[23] = rc.flags;
     for (unsigned i = 0; i < ARRAY_SIZE(channels); ++i)
@@ -94,6 +97,7 @@ void __disable_irq(void) { irq_mask = 1U; }
 void __set_PRIMASK(uint32_t value) { irq_mask = value; }
 void test_enter(void) { ++critical_depth; }
 void test_exit(void) { assert(critical_depth); --critical_depth; }
+void RobotFactoryGroups_NotifyGripperTarget(void) { ++gripper_notifications; }
 
 osThreadId_t osThreadGetId(void) { return &huart5; }
 
@@ -301,25 +305,44 @@ static unsigned angular_travel(unsigned id, unsigned degrees)
 
 static unsigned hard_travel(unsigned id) { return angular_travel(id, 90U); }
 
+static unsigned gripper_down_p(void)
+{
+    const unsigned travel = angular_travel(5U, ROBOT_GRIPPER_SWITCH_DOWN_DEG);
+    return ROBOT_GRIPPER_SWITCH_DOWN_P_SIGN > 0 ? 1500U + travel : 1500U - travel;
+}
+
+static unsigned group_travel_limit(unsigned id, bool increasing)
+{
+    if (id == 5U && increasing == (ROBOT_GRIPPER_SWITCH_DOWN_P_SIGN > 0) &&
+        ROBOT_GRIPPER_SWITCH_DOWN_DEG > 90U)
+        return angular_travel(id, ROBOT_GRIPPER_SWITCH_DOWN_DEG);
+    return hard_travel(id);
+}
+
 static void parse_move(Frame *frame)
 {
     assert(frame->length >= 22U);
     assert(memcmp(frame->bytes, "{G0000", 6U) == 0);
     assert((frame->length - 7U) % 15U == 0U);
-    assert(frame->mode == ROBOT_ARM || frame->mode == ROBOT_WRIST);
-    const unsigned allowed = frame->mode == ROBOT_ARM ? MIDDLE_AXES : LOWER_AXES;
+    assert(frame->mode == ROBOT_ARM || frame->mode == ROBOT_WRIST || frame->mode == ROBOT_DRIVE);
+    unsigned allowed = GRIPPER_AXIS;
+    if (frame->mode == ROBOT_ARM) allowed |= MIDDLE_AXES;
+    if (frame->mode == ROBOT_WRIST) allowed |= LOWER_ARMS;
     unsigned prior_id = 0U;
     for (unsigned offset = 6U; offset < frame->length - 1U; offset += 15U) {
         const char *move = frame->bytes + offset;
         const unsigned id = axis_id(move);
         assert(id > prior_id && (allowed & AXIS(id)));
-        assert(move[4] == 'P' && memcmp(move + 9U, "T0040!", 6U) == 0);
+        const char *duration = id == 5U ? "T0000!" : "T0040!";
+        assert(move[4] == 'P' && memcmp(move + 9U, duration, 6U) == 0);
         unsigned pulse = 0U;
         for (unsigned i = 5U; i <= 8U; ++i) {
             assert(move[i] >= '0' && move[i] <= '9');
             pulse = 10U * pulse + (unsigned)(move[i] - '0');
         }
-        assert(pulse >= 1500U - hard_travel(id) && pulse <= 1500U + hard_travel(id));
+        assert(pulse >= 1500U - group_travel_limit(id, false) &&
+               pulse <= 1500U + group_travel_limit(id, true));
+        if (id == 5U) assert(pulse == 1500U || pulse == gripper_down_p());
         frame->pulse[id - 1U] = pulse;
         frame->axes |= AXIS(id);
         prior_id = id;
@@ -393,11 +416,16 @@ static void gear(int position)
     publish();
 }
 
-static void sticks(int l_v, int l_h, int ch1)
+static void sticks(int l_v, int l_h)
 {
     rc.l_v = l_v;
     rc.l_h = l_h;
-    rc.r_h = ch1;
+    publish();
+}
+
+static void gripper_switch(int position)
+{
+    rc.gripper = position;
     publish();
 }
 
@@ -418,6 +446,20 @@ static unsigned count_kind(unsigned start, Kind kind)
     unsigned count = 0U;
     for (unsigned i = start; i < frame_count; ++i) count += frames[i].kind == kind;
     return count;
+}
+
+static const Frame *expect_gripper_move(unsigned start, unsigned target, RobotMode mode)
+{
+    const Frame *matched = NULL;
+    for (unsigned i = start; i < frame_count; ++i) {
+        const Frame *frame = &frames[i];
+        if (frame->kind != MOVE || !(frame->axes & GRIPPER_AXIS)) continue;
+        assert(!matched && frame->tc && frame->mode == mode);
+        assert(frame->pulse[4] == target);
+        matched = frame;
+    }
+    assert(matched);
+    return matched;
 }
 
 static unsigned stop_set(unsigned start, unsigned end)
@@ -455,6 +497,7 @@ static void near(unsigned actual, unsigned expected, unsigned tolerance)
 
 static void check_max_rate(const Frame *before, const Frame *after, unsigned id)
 {
+    assert(id < 5U);
     assert((before->axes & AXIS(id)) && (after->axes & AXIS(id)));
     const float delta = (float)abs((int)after->pulse[id - 1U] - (int)before->pulse[id - 1U]);
     const uint32_t elapsed = after->start_ms - before->start_ms;
@@ -463,13 +506,17 @@ static void check_max_rate(const Frame *before, const Frame *after, unsigned id)
 
 static void check_motion(unsigned start, unsigned axes, unsigned increasing)
 {
-    assert(frame_count > start);
+    assert(frame_count > start && !(axes & GRIPPER_AXIS));
     for (unsigned i = start; i < frame_count; ++i) {
         const Frame *frame = &frames[i];
-        assert(frame->tc && frame->kind == MOVE && frame->axes == axes);
+        if (!frame->tc || frame->kind != MOVE || frame->axes != axes) {
+            fprintf(stderr, "Expected move axes=%u at frame %u, observed axes=%u (t=%u)\n",
+                    axes, i, frame->axes, (unsigned)frame->start_ms);
+            abort();
+        }
         if (i == start) continue;
         const Frame *prior = &frames[i - 1U];
-        for (unsigned id = 1U; id <= 5U; ++id) {
+        for (unsigned id = 1U; id < 5U; ++id) {
             if (!(axes & AXIS(id))) continue;
             check_max_rate(prior, frame, id);
             assert((increasing & AXIS(id)) ? frame->pulse[id - 1U] > prior->pulse[id - 1U] :
@@ -483,15 +530,6 @@ static void boot_gear(int position)
     gear(position);
     run(210U, true);
     assert(frame_count == 0U && RobotControl_Get(tick).ready);
-}
-
-static unsigned grip_closed(void)
-{
-    const unsigned configured = ROBOT_GRIPPER_CLOSED_P;
-    const unsigned travel = hard_travel(5U);
-    if (configured > 1500U + travel) return 1500U + travel;
-    if (configured < 1500U - travel) return 1500U - travel;
-    return configured;
 }
 
 static const Frame *expect_initial_step(unsigned start, unsigned axes, const unsigned seed[5], unsigned increasing)
@@ -508,7 +546,7 @@ static const Frame *expect_initial_step(unsigned start, unsigned axes, const uns
                 axes, start, first ? first->axes : 0U, frame_count, (unsigned)tick);
         abort();
     }
-    for (unsigned id = 1; id <= 5U; ++id) {
+    for (unsigned id = 1; id < 5U; ++id) {
         if (!(axes & AXIS(id))) continue;
         const unsigned actual = first->pulse[id - 1U];
         const int delta = (int)actual - (int)seed[id - 1U];
@@ -529,21 +567,10 @@ static void check_first_move_time(const Frame *first, uint32_t ready_ms)
     assert(first->start_ms - ready_ms <= FIRST_MOVE_LIMIT_MS);
 }
 
-static void integrate_between_moves(const Frame *prior)
-{
-    const uint32_t update_ms = prior->start_ms + SERVO_RC_PERIOD_MS;
-    const unsigned before = frame_count;
-    while ((int32_t)(tick - update_ms) <= 0) step(true);
-    assert(tick - prior->start_ms <= SERVO_MOVE_INTERVAL_MS && frame_count == before);
-}
-
 static void test_continuous(void)
 {
-    const bool grip_increases = grip_closed() > 1500U;
-    const unsigned closing_axes = grip_increases ? AXIS(5) : 0U;
-    rc.r_h = FULL_STICK;
     boot_gear(ROBOT_SWITCH_MIDDLE);
-    sticks(FULL_STICK, -FULL_STICK, 0);
+    sticks(FULL_STICK, -FULL_STICK);
     run(1600U, true);
     expect_center_step(0U, MIDDLE_AXES, AXIS(3));
     check_motion(0U, MIDDLE_AXES, AXIS(3));
@@ -551,33 +578,30 @@ static void test_continuous(void)
     near(pulse(3U), 1500U + angular_travel(3U, 48U), angular_travel(3U, 2U));
 
     const unsigned reversal = frame_count;
-    sticks(-FULL_STICK, FULL_STICK, 0);
+    sticks(-FULL_STICK, FULL_STICK);
     run(1600U, true);
     check_motion(reversal - 1U, MIDDLE_AXES, AXIS(2));
     near(pulse(2U), 1500U, angular_travel(2U, 2U));
     near(pulse(3U), 1500U, angular_travel(3U, 2U));
 
     const unsigned before_switch = frame_count;
-    sticks(0, 0, 0);
+    rc.gripper = FXI6X_MIDDLE;
+    sticks(0, 0);
     gear(ROBOT_SWITCH_DOWN);
     run(220U, true);
     assert(frame_count == before_switch + 2U);
     assert(stop_set(before_switch, frame_count) == MIDDLE_AXES);
     const unsigned start = frame_count;
-    sticks(-FULL_STICK, FULL_STICK, FULL_STICK);
+    sticks(-FULL_STICK, FULL_STICK);
     run(1600U, true);
-    expect_center_step(start, LOWER_AXES, AXIS(4) | closing_axes);
-    check_motion(start, LOWER_AXES, AXIS(4) | closing_axes);
+    expect_center_step(start, LOWER_ARMS, AXIS(4));
+    check_motion(start, LOWER_ARMS, AXIS(4));
     near(pulse(1U), 1500U - angular_travel(1U, 48U), angular_travel(1U, 2U));
     near(pulse(4U), 1500U + angular_travel(4U, 48U), angular_travel(4U, 2U));
-    const unsigned grip_travel = angular_travel(5U, 48U);
-    near(pulse(5U), grip_increases ? 1500U + grip_travel : 1500U - grip_travel,
-         angular_travel(5U, 2U));
-
     const unsigned lower_reversal = frame_count;
-    sticks(FULL_STICK, -FULL_STICK, -FULL_STICK);
+    sticks(FULL_STICK, -FULL_STICK);
     run(1100U, true);
-    check_motion(lower_reversal - 1U, LOWER_AXES, AXIS(1) | (AXIS(5) ^ closing_axes));
+    check_motion(lower_reversal - 1U, LOWER_ARMS, AXIS(1));
     assert(pulse(1U) > 1500U - angular_travel(1U, 20U));
     assert(pulse(4U) < 1500U + angular_travel(4U, 20U));
 }
@@ -594,16 +618,16 @@ static void test_direct_entry(void)
     check_motion(0U, MIDDLE_AXES, AXIS(2));
 
     const unsigned reversal = frame_count;
-    sticks(FULL_STICK, -FULL_STICK, 0);
+    sticks(FULL_STICK, -FULL_STICK);
     run(1800U, true);
     check_motion(reversal - 1U, MIDDLE_AXES, AXIS(3));
     assert(pulse(2U) < 1500U - angular_travel(2U, 45U));
     assert(pulse(3U) > 1500U + angular_travel(3U, 45U));
 
     const unsigned before_center = pulse(2U);
-    sticks(0, 0, 0);
+    sticks(0, 0);
     run(20U, true);
-    sticks(0, FULL_STICK, 0);
+    sticks(0, FULL_STICK);
     run(80U, true);
     assert(pulse(2U) > before_center);
 }
@@ -611,7 +635,7 @@ static void test_direct_entry(void)
 static void test_cadence(void)
 {
     boot_gear(ROBOT_SWITCH_MIDDLE);
-    sticks(FULL_STICK, 0, 0);
+    sticks(FULL_STICK, 0);
     run(31U, true);
     assert(frame_count == 1U);
     expect_center_step(0U, AXIS(3), AXIS(3));
@@ -633,202 +657,273 @@ static void test_cadence(void)
 static void test_limits(void)
 {
     boot_gear(ROBOT_SWITCH_MIDDLE);
-    sticks(FULL_STICK, FULL_STICK, 0);
+    sticks(FULL_STICK, FULL_STICK);
     run(3200U, true);
     near(pulse(2U), 1500U + hard_travel(2U), 0U);
     near(pulse(3U), 1500U + hard_travel(3U), 0U);
     const unsigned upper_stop = frame_count;
     run(160U, true);
     assert(frame_count == upper_stop);
-    sticks(-FULL_STICK, -FULL_STICK, 0);
+    sticks(-FULL_STICK, -FULL_STICK);
     run(6300U, true);
     near(pulse(2U), 1500U - hard_travel(2U), 0U);
     near(pulse(3U), 1500U - hard_travel(3U), 0U);
 
-    sticks(0, 0, 0);
+    sticks(0, 0);
     gear(ROBOT_SWITCH_DOWN);
     run(220U, true);
-    sticks(FULL_STICK, FULL_STICK, FULL_STICK);
+    const unsigned closing = frame_count;
+    rc.gripper = FXI6X_LOW;
+    sticks(FULL_STICK, FULL_STICK);
     run(3200U, true);
     near(pulse(1U), 1500U + hard_travel(1U), 0U);
     near(pulse(4U), 1500U + hard_travel(4U), 0U);
-    near(pulse(5U), grip_closed(), 0U);
-    const unsigned closed_stop = frame_count;
+    expect_gripper_move(closing, gripper_down_p(), ROBOT_WRIST);
+#ifdef TEST_EXPECTED_GRIPPER_DOWN_P
+    near(pulse(5U), TEST_EXPECTED_GRIPPER_DOWN_P, 0U);
+#endif
+    const unsigned down_stop = frame_count;
     run(160U, true);
-    assert(frame_count == closed_stop);
-    sticks(-FULL_STICK, -FULL_STICK, -FULL_STICK);
+    assert(frame_count == down_stop);
+    rc.gripper = FXI6X_HIGH;
+    sticks(-FULL_STICK, -FULL_STICK);
     run(6300U, true);
     near(pulse(1U), 1500U - hard_travel(1U), 0U);
     near(pulse(4U), 1500U - hard_travel(4U), 0U);
-    near(pulse(5U), 1500U, 0U);
+    expect_gripper_move(down_stop, 1500U, ROBOT_WRIST);
 }
 
 static void test_gripper(void)
 {
-    const unsigned closing_axes = grip_closed() > 1500U ? AXIS(5) : 0U;
-    const unsigned opening_axes = AXIS(5) ^ closing_axes;
+    rc.gripper = FXI6X_LOW;
     rc.r_h = FULL_STICK;
     rc.r_v = -FULL_STICK;
     gear(ROBOT_SWITCH_DOWN);
     const uint32_t entered_ms = wait_for_mode(ROBOT_WRIST);
-    run(580U, true);
-    const Frame *first = expect_center_step(0U, AXIS(5), closing_axes);
+    assert(RobotControl_Get(tick).rc.switch_d == FXI6X_LOW);
+    run(430U, true);
+    const Frame *first = expect_gripper_move(0U, gripper_down_p(), ROBOT_WRIST);
+    assert(frame_count == 1U && first->axes == GRIPPER_AXIS && gripper_notifications == 1U);
     check_first_move_time(first, entered_ms);
-    check_motion(0U, AXIS(5), closing_axes);
-    assert(pulse(5U) != 1500U && pulse(5U) != grip_closed());
 
-    integrate_between_moves(last_move(5U));
-    const unsigned held = frame_count;
-    const unsigned held_pulse = pulse(5U);
-    sticks(0, 0, 0);
+    gripper_switch(FXI6X_MIDDLE);
+    assert(RobotControl_Get(tick).rc.switch_d == FXI6X_MIDDLE);
     run(150U, true);
+    rc.r_h = -FULL_STICK;
     rc.r_v = FULL_STICK;
     publish();
     run(150U, true);
-    assert(frame_count == held && pulse(5U) == held_pulse);
-
-    /* The smallest decoded CH1 deflection can move one pulse in either direction. */
-    for (int stick = 1; stick >= -1; stick -= 2) {
-        const unsigned before = frame_count;
-        const unsigned previous_pulse = pulse(5U);
-        const unsigned increasing = stick > 0 ? closing_axes : opening_axes;
-        const uint32_t small_start_ms = tick;
-        sticks(0, 0, stick);
-        assert(RobotControl_Get(tick).rc.rocker_r_h == stick);
-        while (frame_count == before && tick - small_start_ms < 3500U) step(true);
-        assert(frame_count == before + 1U);
-        check_motion(before - 1U, AXIS(5), increasing);
-        near(pulse(5U), increasing ? previous_pulse + 1U : previous_pulse - 1U, 0U);
-    }
+    gripper_switch(FXI6X_LOW);
+    run(160U, true);
+    assert(frame_count == 1U && gripper_notifications == 1U);
 
     const unsigned reversal = frame_count;
-    sticks(0, 0, -FULL_STICK);
+    const uint32_t reversed_ms = tick;
+    gripper_switch(FXI6X_HIGH);
+    assert(RobotControl_Get(tick).rc.switch_d == FXI6X_HIGH);
     run(300U, true);
-    check_motion(reversal - 1U, AXIS(5), opening_axes);
-    assert(pulse(5U) != 1500U);
+    first = expect_gripper_move(reversal, 1500U, ROBOT_WRIST);
+    assert(frame_count == reversal + 1U && first->axes == GRIPPER_AXIS);
+    check_first_move_time(first, reversed_ms);
 
-    const unsigned before_exit = frame_count;
-    gear(ROBOT_SWITCH_UP);
-    run(170U, true);
-    assert(frame_count == before_exit + 3U && stop_set(before_exit, frame_count) == LOWER_AXES);
-
-    const unsigned offset = angular_travel(5U, 22U);
-    const unsigned measured = closing_axes ? 1500U + offset : 1500U - offset;
-    const unsigned seed[5] = {1500U, 0U, 0U, 1500U, measured};
-    char reply[sizeof("#005P0000!")];
-    assert(snprintf(reply, sizeof(reply), "#005P%04u!", measured) == (int)sizeof(reply) - 1);
-    for (unsigned attempt = 0U; attempt < 2U; ++attempt) {
-        answers[0][attempt] = (Reply){.bytes = "#001P1500!"};
-        answers[3][attempt] = (Reply){.bytes = "#004P1500!"};
-        answers[4][attempt] = (Reply){.bytes = reply};
-    }
+    answers[0][0] = (Reply){.bytes = "#001P1500!"};
+    answers[3][0] = (Reply){.bytes = "#004P1500!"};
+    answers[4][0] = (Reply){.bytes = "#005P1490!"};
 
     const unsigned reentry = frame_count;
-    sticks(0, 0, FULL_STICK);
-    gear(ROBOT_SWITCH_DOWN);
-    run(150U, true);
-    assert(queries[4] == 1U && count_kind(reentry, QUERY) == 3U);
-    first = expect_initial_step(reentry, AXIS(5), seed, closing_axes);
-    assert(first == &frames[reentry + 3U]);
+    rc.flags = 0x08U;
+    rc.gripper = FXI6X_LOW;
+    publish();
+    run(110U, true);
+    assert(frame_count == reentry && !RobotControl_Get(tick).ready);
+    assert(gripper_notifications == 2U);
+    rc.flags = 0U;
+    publish();
+    run(250U, true);
+    assert(RobotControl_Get(tick).mode == ROBOT_WRIST && queries[4] == 1U);
+    assert(count_kind(reentry, STOP) == 0U && count_kind(reentry, QUERY) == 3U);
+    first = expect_gripper_move(reentry, gripper_down_p(), ROBOT_WRIST);
+    assert(first == &frames[reentry + 3U] && first->axes == GRIPPER_AXIS);
     check_first_move_time(first, frames[reentry + 2U].rx_end_ms);
+    assert(gripper_notifications == 3U);
 
-    const unsigned before_loss = frame_count;
+    char reply[sizeof("#005P0000!")];
+    assert(snprintf(reply, sizeof(reply), "#005P%04u!", gripper_down_p()) == (int)sizeof(reply) - 1);
+    answers[0][1] = (Reply){.bytes = "#001P1500!"};
+    answers[3][1] = (Reply){.bytes = "#004P1500!"};
+    answers[4][1] = (Reply){.bytes = reply};
+    const unsigned same_target_reentry = frame_count;
     rc.flags = 0x08U;
     publish();
     run(110U, true);
-    assert(frame_count == before_loss && !RobotControl_Get(tick).ready);
+    assert(frame_count == same_target_reentry && !RobotControl_Get(tick).ready);
     rc.flags = 0U;
-    sticks(0, 0, -FULL_STICK);
-    run(160U, true);
-    assert(RobotControl_Get(tick).mode == ROBOT_WRIST && queries[4] == 2U);
-    assert(count_kind(before_loss, STOP) == 0U && count_kind(before_loss, QUERY) == 3U);
-    first = expect_initial_step(before_loss, AXIS(5), seed, opening_axes);
-    check_first_move_time(first, frames[before_loss + 2U].rx_end_ms);
+    publish();
+    run(250U, true);
+    assert(queries[4] == 2U && count_kind(same_target_reentry, QUERY) == 3U);
+    assert(frame_count == same_target_reentry + 3U && gripper_notifications == 3U);
 }
 
-static void test_gripper_outside(void)
+static void check_held_gripper_gear_change(unsigned start, unsigned stops, unsigned query_count)
 {
-    const bool closing_increases = grip_closed() > 1500U;
-    const unsigned offset = angular_travel(5U, 8U);
-    for (unsigned side = 0U; side < 2U; ++side) {
-        const bool beyond_closed = side != 0U;
-        const unsigned endpoint = beyond_closed ? grip_closed() : 1500U;
-        const bool outside_increases = beyond_closed == closing_increases;
-        const unsigned outside = outside_increases ? endpoint + offset : endpoint - offset;
-        /* Some configured closed endpoints coincide with the electronic limit. */
-        if (outside < 1500U - hard_travel(5U) || outside > 1500U + hard_travel(5U)) continue;
-        if (!side) boot_gear(ROBOT_SWITCH_DOWN);
-
-        const unsigned before_exit = frame_count;
-        gear(ROBOT_SWITCH_UP);
-        run(170U, true);
-        assert(frame_count == before_exit + 3U && stop_set(before_exit, frame_count) == LOWER_AXES);
-
-        char reply[sizeof("#005P0000!")];
-        assert(snprintf(reply, sizeof(reply), "#005P%04u!", outside) == (int)sizeof(reply) - 1);
-        answers[0][side] = (Reply){.bytes = "#001P1500!"};
-        answers[3][side] = (Reply){.bytes = "#004P1500!"};
-        answers[4][side] = (Reply){.bytes = reply};
-        const unsigned reentry = frame_count;
-        const int outward = beyond_closed ? FULL_STICK : -FULL_STICK;
-        sticks(0, 0, outward);
-        gear(ROBOT_SWITCH_DOWN);
-        run(200U, true);
-        assert(queries[4] == side + 1U && count_kind(reentry, QUERY) == 3U);
-        assert(count_kind(reentry, MOVE) == 0U);
-
-        sticks(0, 0, 0);
-        run(100U, true);
-        assert(count_kind(reentry, MOVE) == 0U);
-        const uint32_t pushed_ms = tick;
-        sticks(0, 0, -outward);
-        run(120U, true);
-        const unsigned seed[5] = {0U, 0U, 0U, 0U, outside};
-        const unsigned increasing = outside_increases ? 0U : AXIS(5);
-        const Frame *first = expect_initial_step(reentry, AXIS(5), seed, increasing);
-        check_first_move_time(first, pushed_ms);
-        check_motion(reentry + 3U, AXIS(5), increasing);
-        assert(outside_increases ? pulse(5U) > endpoint : pulse(5U) < endpoint);
-
-        integrate_between_moves(last_move(5U));
-        const unsigned before_hold = frame_count;
-        const unsigned before_hold_pulse = pulse(5U);
-        sticks(0, 0, outward);
-        run(100U, true);
-        assert(frame_count == before_hold && pulse(5U) == before_hold_pulse);
+    assert(stop_set(start, frame_count) == stops && count_kind(start, QUERY) == query_count);
+    for (unsigned i = start; i < frame_count; ++i) {
+        const Frame *frame = &frames[i];
+        if (frame->kind != MOVE) assert(frame->tc && frame->id != 5U);
+        else assert(frame->tc && !(frame->axes & GRIPPER_AXIS));
     }
 }
 
-static void test_gripper_disabled(void)
+static const Frame *gripper_at_arm_cadence(int position, unsigned arm_id, unsigned target, RobotMode mode)
 {
-    assert(ROBOT_GRIPPER_CLOSED_P == 0U || ROBOT_GRIPPER_CLOSED_P == 1500U);
+    const uint32_t next_ms = last_move(arm_id)->start_ms + SERVO_MOVE_INTERVAL_MS;
+    const unsigned start = frame_count;
+    assert((int32_t)(tick - next_ms) <= 0);
+    while ((int32_t)(tick - next_ms) < 0) step(true);
+    assert(frame_count == start);
+    gripper_switch(position);
+    run(125U, true);
+    const Frame *first = expect_gripper_move(start, target, mode);
+    assert(first == &frames[start] && first->start_ms == next_ms);
+    check_max_rate(&frames[start - 1U], first, arm_id);
+    return first;
+}
+
+static void test_gripper_across_gears(void)
+{
     boot_gear(ROBOT_SWITCH_DOWN);
-    sticks(0, 0, FULL_STICK);
-    run(170U, true);
-    sticks(0, 0, -FULL_STICK);
-    run(170U, true);
-    assert(frame_count == 0U);
+    sticks(FULL_STICK, FULL_STICK);
+    run(86U, true);
+    assert(gripper_at_arm_cadence(FXI6X_LOW, 1U, gripper_down_p(), ROBOT_WRIST)->axes == LOWER_AXES);
+    assert(gripper_notifications == 1U);
 
-    sticks(FULL_STICK, -FULL_STICK, FULL_STICK);
-    run(155U, true);
-    check_motion(0U, AXIS(1) | AXIS(4), AXIS(1));
-
+    unsigned start = frame_count;
     gear(ROBOT_SWITCH_UP);
-    const unsigned before_exit = frame_count;
-    run(170U, true);
-    assert(frame_count == before_exit + 3U && stop_set(before_exit, frame_count) == LOWER_AXES);
-    answers[4][0] = (Reply){.bytes = "#005P1620!"};
-    const unsigned reentry = frame_count;
-    sticks(0, 0, FULL_STICK);
+    run(160U, true);
+    check_held_gripper_gear_change(start, LOWER_ARMS, 0U);
+    assert(count_kind(start, MOVE) == 0U && gripper_notifications == 1U);
+
+    start = frame_count;
+    const uint32_t switched_ms = tick;
+    gripper_switch(FXI6X_HIGH);
+    run(160U, true);
+    const Frame *upper = expect_gripper_move(start, 1500U, ROBOT_DRIVE);
+    assert(frame_count == start + 1U && upper->axes == GRIPPER_AXIS);
+    check_first_move_time(upper, switched_ms);
+
+    start = frame_count;
+    answers[0][0] = (Reply){.bytes = "#001P1420!"};
+    answers[3][0] = (Reply){.bytes = "#004P1580!"};
     gear(ROBOT_SWITCH_DOWN);
-    run(260U, true);
-    assert(queries[4] == 1U && count_kind(reentry, MOVE) == 0U);
+    run(160U, true);
+    check_held_gripper_gear_change(start, 0U, 2U);
+    assert(queries[0] == 1U && queries[3] == 1U && count_kind(start, MOVE) > 0U);
+
+    start = frame_count;
+    gear(ROBOT_SWITCH_MIDDLE);
+    run(160U, true);
+    check_held_gripper_gear_change(start, LOWER_ARMS, 0U);
+    assert(count_kind(start, MOVE) > 0U && gripper_notifications == 2U);
+    const Frame *middle = gripper_at_arm_cadence(FXI6X_LOW, 2U, gripper_down_p(), ROBOT_ARM);
+    assert(middle->axes == (MIDDLE_AXES | GRIPPER_AXIS));
+    assert(queries[4] == 0U && gripper_notifications == 3U);
+}
+
+static void test_gripper_notifications(void)
+{
+    rc.gripper = FXI6X_HIGH;
+    boot_gear(ROBOT_SWITCH_UP);
+    assert(gripper_notifications == 0U);
+    gripper_switch(FXI6X_LOW);
+    run(270U, true);
+    assert(gripper_notifications == 1U);
+
+    gripper_switch(FXI6X_MIDDLE);
+    run(90U, true);
+    gripper_switch(FXI6X_LOW);
+    run(90U, true);
+    assert(gripper_notifications == 1U);
+    gear(ROBOT_SWITCH_DOWN);
+    run(130U, true);
+    assert(gripper_notifications == 1U);
+
+    gear(ROBOT_SWITCH_MIDDLE);
+    gripper_switch(FXI6X_HIGH);
+    run(15U, true);
+    assert(RobotControl_Get(tick).mode == ROBOT_WAIT && gripper_notifications == 1U);
+    tc_delay_ms = 25U;
+    const unsigned before_switch = frame_count;
+    wait_for_mode(ROBOT_ARM);
+    assert(gripper_notifications == 2U);
+    assert(frame_count == before_switch + 1U && frames[before_switch].kind == STOP);
+    run(160U, true);
+    assert(tx_aborts > 1U && gripper_notifications == 2U);
+    tc_delay_ms = 0U;
+
+    rc.flags = 0x08U;
+    gripper_switch(FXI6X_LOW);
+    run(100U, true);
+    assert(!RobotControl_Get(tick).ready && gripper_notifications == 2U);
+    rc.flags = 0U;
+    gripper_switch(FXI6X_HIGH);
+    run(240U, true);
+    assert(gripper_notifications == 2U);
+}
+
+static void test_gripper_same_target(void)
+{
+    assert(gripper_down_p() == 1500U);
+    rc.gripper = FXI6X_LOW;
+    boot_gear(ROBOT_SWITCH_UP);
+    gripper_switch(FXI6X_HIGH);
+    run(160U, true);
+    gripper_switch(FXI6X_MIDDLE);
+    run(40U, true);
+    gripper_switch(FXI6X_LOW);
+    run(160U, true);
+    assert(frame_count == 0U && gripper_notifications == 0U);
+}
+
+static void test_gripper_read_limits(void)
+{
+    boot_gear(ROBOT_SWITCH_UP);
+    for (unsigned side = 0U; side < 2U; ++side) {
+        const bool upper = side != 0U;
+        const unsigned travel = group_travel_limit(5U, upper);
+        const unsigned boundary = upper ? 1500U + travel : 1500U - travel;
+        const unsigned beyond = upper ? boundary + 1U : boundary - 1U;
+        const unsigned reentry = frame_count;
+        rc.flags = 0x08U;
+        gripper_switch(FXI6X_MIDDLE);
+        run(110U, true);
+        assert(frame_count == reentry && !RobotControl_Get(tick).ready);
+
+        char rejected_reply[sizeof("#005P0000!")], accepted_reply[sizeof("#005P0000!")];
+        assert(snprintf(rejected_reply, sizeof(rejected_reply), "#005P%04u!", beyond) ==
+               (int)sizeof(rejected_reply) - 1);
+        assert(snprintf(accepted_reply, sizeof(accepted_reply), "#005P%04u!", boundary) ==
+               (int)sizeof(accepted_reply) - 1);
+        answers[4][2U * side] = (Reply){.bytes = rejected_reply};
+        answers[4][2U * side + 1U] = (Reply){.bytes = accepted_reply};
+
+        rc.flags = 0U;
+        publish();
+        run(180U, true);
+        assert(queries[4] == 2U * (side + 1U) && count_kind(reentry, QUERY) == 2U);
+        assert(frame_count == reentry + 2U);
+        const uint32_t switched_ms = tick;
+        gripper_switch(FXI6X_HIGH);
+        run(100U, true);
+        const Frame *first = expect_gripper_move(reentry, 1500U, ROBOT_DRIVE);
+        assert(first == &frames[reentry + 2U] && frame_count == reentry + 3U);
+        check_first_move_time(first, switched_ms);
+    }
 }
 
 static void test_switch_success(void)
 {
     boot_gear(ROBOT_SWITCH_MIDDLE);
-    sticks(FULL_STICK, -FULL_STICK, 0);
+    sticks(FULL_STICK, -FULL_STICK);
     run(245U, true);
     expect_center_step(0U, MIDDLE_AXES, AXIS(3));
     const unsigned prior2 = pulse(2U), prior3 = pulse(3U);
@@ -846,9 +941,9 @@ static void test_switch_success(void)
     const unsigned before_upper = frame_count;
     gear(ROBOT_SWITCH_UP);
     run(220U, true);
-    assert(frame_count == before_upper + 3U && stop_set(before_upper, frame_count) == LOWER_AXES);
+    assert(frame_count == before_upper + 2U && stop_set(before_upper, frame_count) == LOWER_ARMS);
     run(260U, true);
-    assert(frame_count == before_upper + 3U);
+    assert(frame_count == before_upper + 2U);
 
     const unsigned before_middle = frame_count;
     const unsigned measured[5] = {0U, 1488U, 1512U, 0U, 0U};
@@ -868,34 +963,35 @@ static void test_switch_success(void)
 static void test_switch_fallback(void)
 {
     boot_gear(ROBOT_SWITCH_DOWN);
-    sticks(FULL_STICK, -FULL_STICK, FULL_STICK);
+    rc.gripper = FXI6X_LOW;
+    sticks(FULL_STICK, -FULL_STICK);
     run(440U, true);
-    const unsigned old4 = pulse(4U);
+    const unsigned old4 = pulse(4U), old5 = pulse(5U);
     const unsigned before_upper = frame_count;
+    rc.gripper = FXI6X_MIDDLE;
     gear(ROBOT_SWITCH_UP);
     run(180U, true);
-    assert(stop_set(before_upper, frame_count) == LOWER_AXES);
-    sticks(0, 0, 0);
+    assert(stop_set(before_upper, frame_count) == LOWER_ARMS);
+    sticks(0, 0);
     gear(ROBOT_SWITCH_MIDDLE);
     run(190U, true);
     const unsigned before_lower = frame_count;
 
     /* Correct 004 on the wire, but arriving inside the wrong transaction or after the read phase. */
-    answers[3][0] = (Reply){.bytes = "#004P1675!", .delay_ms = 75U};
+    answers[3][0] = (Reply){.bytes = "#004P1675!", .delay_ms = 35U};
     answers[3][1] = (Reply){.bytes = "#004P1676!", .delay_ms = 65U};
     answers[0][0] = (Reply){.bytes = "#004P1623!"};    /* Wrong ID. */
-    answers[0][1] = (Reply){.bytes = "#001P2600!"};    /* Invalid protocol position. */
-    answers[0][2] = (Reply){.bytes = "#001P1531!", .delay_ms = 3U};
-    answers[4][0] = (Reply){.bytes = "#005P1516!", .error = USART_ISR_FE};
-    answers[4][1] = (Reply){.bytes = "junk#005P512!#005P1517!", .delay_ms = 2U}; /* Soft-limit rejection. */
-    const unsigned measured[5] = {1531U, 0U, 0U, old4, 1517U};
+    answers[0][1] = (Reply){.bytes = "#001P1516!", .error = USART_ISR_FE};
+    answers[0][2] = (Reply){.bytes = "junk#001P512!#001P1531!", .delay_ms = 3U}; /* Soft-limit rejection. */
+    const unsigned measured[5] = {1531U, 0U, 0U, old4, 0U};
     rc.l_h = rc.l_v = rc.r_h = 0;
     rc.r_v = FULL_STICK;
+    rc.gripper = FXI6X_MIDDLE;
     gear(ROBOT_SWITCH_DOWN);
     run(245U, true);
 
     assert(uart_errors == 1U);
-    if (queries[0] != 3U || queries[3] != 3U || queries[4] != 2U) {
+    if (queries[0] != 3U || queries[3] != 3U || queries[4] != 0U) {
         fprintf(stderr, "PRAD counts: 001=%u, 004=%u, 005=%u\n", queries[0], queries[3], queries[4]);
         abort();
     }
@@ -914,21 +1010,28 @@ static void test_switch_fallback(void)
     }
     assert(!(uart7.CR1 & USART_CR1_RXNEIE_RXFNEIE) && !(uart7.CR3 & USART_CR3_EIE));
     run(35U, true);
-    sticks(FULL_STICK, -FULL_STICK, FULL_STICK);
+    rc.gripper = FXI6X_LOW;
+    sticks(FULL_STICK, -FULL_STICK);
     run(65U, true);
-    expect_initial_step(before_lower, LOWER_AXES, measured, AXIS(1) | AXIS(5));
+    expect_initial_step(before_lower, LOWER_ARMS, measured, AXIS(1));
+    assert(count_kind(before_lower, MOVE) > 0U && pulse(5U) == old5);
+    for (unsigned i = before_lower; i < frame_count; ++i) assert(!(frames[i].axes & GRIPPER_AXIS));
 }
 
 static void test_all_missing(void)
 {
     boot_gear(ROBOT_SWITCH_DOWN);
-    sticks(FULL_STICK, -FULL_STICK, FULL_STICK);
+    rc.gripper = FXI6X_LOW;
+    sticks(FULL_STICK, -FULL_STICK);
     run(400U, true);
-    const unsigned base[5] = {pulse(1U), 0U, 0U, pulse(4U), pulse(5U)};
-    gear(ROBOT_SWITCH_UP);
-    run(160U, true);
+    const unsigned base[5] = {pulse(1U), 0U, 0U, pulse(4U), 0U};
     const unsigned first = frame_count;
-    gear(ROBOT_SWITCH_DOWN);
+    rc.flags = 0x08U;
+    publish();
+    run(160U, true);
+    assert(frame_count == first && !RobotControl_Get(tick).ready);
+    rc.flags = 0U;
+    publish();
     run(260U, true);
     assert(queries[0] == 3U && queries[3] == 3U && queries[4] == 3U);
     assert(count_kind(first, STOP) == 0U && count_kind(first, QUERY) == 9U);
@@ -936,15 +1039,16 @@ static void test_all_missing(void)
     assert(last_query->kind == QUERY && last_query->rx_closed);
     const uint32_t duration = last_query->rx_end_ms - frames[first].start_ms;
     assert(duration <= 100U);
-    const Frame *first_move = expect_initial_step(first, LOWER_AXES, base, AXIS(1) | AXIS(5));
+    const Frame *first_move = expect_initial_step(first, LOWER_ARMS, base, AXIS(1));
     assert(first_move == last_query + 1U);
     check_first_move_time(first_move, last_query->rx_end_ms);
+    for (unsigned i = first; i < frame_count; ++i) assert(!(frames[i].axes & GRIPPER_AXIS));
 }
 
 static void test_scan_deadline(void)
 {
     boot_gear(ROBOT_SWITCH_DOWN);
-    sticks(FULL_STICK, 0, 0);
+    sticks(FULL_STICK, 0);
     run(400U, true);
     const unsigned fallback[5] = {pulse(1U), 0U, 0U, 1500U, 1500U};
     gear(ROBOT_SWITCH_UP);
@@ -971,7 +1075,7 @@ static void test_scan_deadline(void)
 static void test_fallback_history(void)
 {
     boot_gear(ROBOT_SWITCH_MIDDLE);
-    sticks(FULL_STICK, FULL_STICK, 0);
+    sticks(FULL_STICK, FULL_STICK);
     run(370U, true);
     const unsigned last_sent[5] = {0U, pulse(2U), pulse(3U), 0U, 0U};
     gear(ROBOT_SWITCH_UP);
@@ -979,14 +1083,14 @@ static void test_fallback_history(void)
     answers[1][0] = (Reply){.bytes = "#002P1620!"};
     answers[2][0] = (Reply){.bytes = "#003P1380!"};
     const unsigned before_seed = frame_count;
-    sticks(0, 0, 0);
+    sticks(0, 0);
     gear(ROBOT_SWITCH_MIDDLE);
     run(210U, true);
     assert(queries[1] == 1U && queries[2] == 1U && count_kind(before_seed, MOVE) == 0U);
     gear(ROBOT_SWITCH_UP);
     run(130U, true);
     const unsigned before_fallback = frame_count;
-    sticks(FULL_STICK, FULL_STICK, 0);
+    sticks(FULL_STICK, FULL_STICK);
     gear(ROBOT_SWITCH_MIDDLE);
     run(230U, true);
     assert(count_kind(before_fallback, QUERY) == 6U);
@@ -997,7 +1101,7 @@ static void test_fallback_history(void)
 static void test_rapid_switch(void)
 {
     boot_gear(ROBOT_SWITCH_MIDDLE);
-    sticks(FULL_STICK, FULL_STICK, 0);
+    sticks(FULL_STICK, FULL_STICK);
     run(170U, true);
     const unsigned before = frame_count;
     const unsigned prior[5] = {0U, pulse(2U), pulse(3U), 0U, 0U};
@@ -1026,7 +1130,7 @@ static void test_rapid_switch(void)
 static void test_failsafe(void)
 {
     boot_gear(ROBOT_SWITCH_MIDDLE);
-    sticks(FULL_STICK, 0, 0);
+    sticks(FULL_STICK, 0);
     run(230U, true);
     const unsigned before_loss = frame_count;
     const unsigned last_sent[5] = {0U, 1500U, pulse(3U), 0U, 0U};
@@ -1038,11 +1142,11 @@ static void test_failsafe(void)
     rc.flags = 0U;
     publish();
     run(220U, true);
-    assert(count_kind(before_loss, QUERY) == 6U);
+    assert(count_kind(before_loss, QUERY) == 9U && queries[4] == 3U);
     assert(count_kind(before_loss, STOP) == 0U);
     const Frame *first = expect_initial_step(before_loss, AXIS(3), last_sent, AXIS(3));
-    assert(first == &frames[before_loss + 6U]);
-    check_first_move_time(first, frames[before_loss + 5U].rx_end_ms);
+    assert(first == &frames[before_loss + 9U]);
+    check_first_move_time(first, frames[before_loss + 8U].rx_end_ms);
     run(ROBOT_LINK_TIMEOUT_MS + 10U, false);
     const unsigned after_timeout = frame_count;
     run(200U, false);
@@ -1052,7 +1156,7 @@ static void test_failsafe(void)
 static void test_busy(void)
 {
     boot_gear(ROBOT_SWITCH_MIDDLE);
-    sticks(FULL_STICK, 0, 0);
+    sticks(FULL_STICK, 0);
     hal_busy = true;
     for (unsigned i = 0; i < 35U && !tx_attempts; ++i) step(true);
     assert(tx_attempts == 1U && frame_count == 0U);
@@ -1060,11 +1164,11 @@ static void test_busy(void)
     hold_txe = true;
     run(110U, true);
     assert(frame_count == 0U && stalled_reads >= 20U);
-    sticks(0, 0, 0);
+    sticks(0, 0);
     hold_txe = false;
     run(130U, true);
     assert(frame_count == 0U);
-    sticks(-FULL_STICK, 0, 0);
+    sticks(-FULL_STICK, 0);
     run(45U, true);
     expect_center_step(0U, AXIS(3), 0U);
 }
@@ -1072,17 +1176,17 @@ static void test_busy(void)
 static void test_preemption(void)
 {
     boot_gear(ROBOT_SWITCH_MIDDLE);
-    sticks(0, FULL_STICK, 0);
+    sticks(0, FULL_STICK);
     preempt_before_start = true;
     run(170U, true);
     assert(!preempt_before_start && RobotControl_Get(tick).mode == ROBOT_DRIVE);
     assert(count_kind(0U, MOVE) == 0U && stop_set(0U, frame_count) == MIDDLE_AXES);
 
-    sticks(0, 0, 0);
+    sticks(0, 0);
     gear(ROBOT_SWITCH_MIDDLE);
     run(250U, true);
     const unsigned before_start = frame_count;
-    sticks(0, FULL_STICK, 0);
+    sticks(0, FULL_STICK);
     preempt_after_start = true;
     run(180U, true);
     assert(frame_count == before_start + 1U);
@@ -1108,13 +1212,14 @@ static const Frame *move_at_next_cadence(const Frame *prior)
 static void test_uart_fault(void)
 {
     boot_gear(ROBOT_SWITCH_DOWN);
-    sticks(FULL_STICK, FULL_STICK, FULL_STICK);
+    sticks(FULL_STICK, FULL_STICK);
     run(100U, true);
-    const Frame *sent = last_move(5U);
-    assert(sent->axes == LOWER_AXES);
+    const Frame *sent = last_move(1U);
+    assert(sent->axes == LOWER_ARMS);
     const unsigned initial_aborts = tx_aborts;
     const unsigned initial_flushes = tx_flushes;
     cut_after = sizeof("{G0000#001P0000T0040!") - 1U;
+    gripper_switch(FXI6X_LOW);
     const Frame *failed = sent;
     for (unsigned attempt = 0U; attempt < 3U; ++attempt) {
         const Frame *earlier = failed;
@@ -1128,19 +1233,51 @@ static void test_uart_fault(void)
     assert(stalled_reads >= 60U && tx_flushes == initial_flushes);
 
     cut_after = 0U;
-    sticks(-FULL_STICK, 0, -FULL_STICK);
+    rc.gripper = FXI6X_HIGH;
+    sticks(-FULL_STICK, 0);
     const unsigned resumed = frame_count;
     const Frame *recovered = move_at_next_cadence(failed);
-    assert(recovered == expect_initial_step(resumed, AXIS(1) | AXIS(5), sent->pulse, 0U));
+    assert(recovered == expect_initial_step(resumed, AXIS(1) | GRIPPER_AXIS, sent->pulse, 0U));
+    assert(recovered == expect_gripper_move(resumed, 1500U, ROBOT_WRIST));
     assert(tx_aborts == initial_aborts + 3U);
 
-    sticks(0, 0, 0);
-    run(130U, true);
-    assert(frame_count == resumed + 1U);
+    tc_delay_ms = 25U;
+    rc.gripper = FXI6X_LOW;
+    sticks(0, 0);
+    failed = move_at_next_cadence(recovered);
+    assert(failed->complete && !failed->tc && failed->axes == GRIPPER_AXIS && failed->pulse[4] == gripper_down_p());
+    assert(tx_aborts == initial_aborts + 4U);
 
-    sticks(0, -FULL_STICK, 0);
+    tc_delay_ms = 0U;
+    gripper_switch(FXI6X_MIDDLE);
+    const unsigned centered = frame_count;
+    run(130U, true);
+    assert(frame_count == centered);
+
+    sticks(0, -FULL_STICK);
     run(42U, true);
-    expect_initial_step(resumed + 1U, AXIS(4), sent->pulse, 0U);
+    expect_initial_step(centered, AXIS(4), sent->pulse, 0U);
+    const unsigned reasserted = frame_count;
+    gripper_switch(FXI6X_HIGH);
+    run(170U, true);
+    expect_gripper_move(reasserted, 1500U, ROBOT_WRIST);
+}
+
+static void test_gripper_prefirst_fault(void)
+{
+    boot_gear(ROBOT_SWITCH_UP);
+    hal_busy = true;
+    gripper_switch(FXI6X_LOW);
+    run(110U, true);
+    assert(tx_attempts > 1U && frame_count == 0U && tx_aborts == 0U);
+    hal_busy = false;
+    gripper_switch(FXI6X_HIGH);
+    run(150U, true);
+    assert(frame_count == 0U);
+    gripper_switch(FXI6X_LOW);
+    run(150U, true);
+    assert(frame_count == 1U);
+    expect_gripper_move(0U, gripper_down_p(), ROBOT_DRIVE);
 }
 
 static void test_tx_complete(void)
@@ -1149,7 +1286,7 @@ static void test_tx_complete(void)
     const unsigned initial_aborts = tx_aborts;
     const unsigned initial_flushes = tx_flushes;
     tc_delay_ms = 3U;
-    sticks(0, FULL_STICK, 0);
+    sticks(0, FULL_STICK);
     run(77U, true);
     const Frame *sent = last_move(2U);
     assert(frame_count >= 2U && sent->tc_ms - sent->last_byte_ms == 3U);
@@ -1162,23 +1299,23 @@ static void test_tx_complete(void)
     assert(tx_aborts == initial_aborts + 1U && tx_flushes == initial_flushes);
 
     tc_delay_ms = 0U;
-    sticks(0, -FULL_STICK, 0);
+    sticks(0, -FULL_STICK);
     const unsigned resumed = frame_count;
     const Frame *recovered = move_at_next_cadence(failed);
     assert(recovered == expect_initial_step(resumed, AXIS(2), sent->pulse, 0U));
     assert(tx_aborts == initial_aborts + 1U);
 
     tc_delay_ms = 25U;
-    sticks(0, FULL_STICK, 0);
+    sticks(0, FULL_STICK);
     failed = move_at_next_cadence(recovered);
     assert(failed->complete && !failed->tc && tx_aborts == initial_aborts + 2U);
 
     tc_delay_ms = 0U;
-    sticks(0, 0, 0);
+    sticks(0, 0);
     const unsigned before_center = frame_count;
     run(130U, true);
     assert(frame_count == before_center);
-    sticks(0, -FULL_STICK, 0);
+    sticks(0, -FULL_STICK);
     run(42U, true);
     expect_initial_step(before_center, AXIS(2), recovered->pulse, 0U);
 }
@@ -1186,39 +1323,35 @@ static void test_tx_complete(void)
 static void test_fault_switch(void)
 {
     boot_gear(ROBOT_SWITCH_DOWN);
-    sticks(0, 0, FULL_STICK);
-    run(115U, true);
-    const Frame *sent = last_move(5U);
-    assert(sent->axes == AXIS(5));
+    gripper_switch(FXI6X_LOW);
+    run(SERVO_MOVE_INTERVAL_MS, true);
+    const Frame *sent = expect_gripper_move(0U, gripper_down_p(), ROBOT_WRIST);
+    assert(sent->axes == GRIPPER_AXIS);
     tc_delay_ms = 25U;
+    gripper_switch(FXI6X_HIGH);
     const Frame *failed = move_at_next_cadence(sent);
-    assert(failed->complete && !failed->tc && failed->axes == AXIS(5));
-    assert(failed->pulse[4] > sent->pulse[4] && tx_aborts == 1U);
+    assert(failed->complete && !failed->tc && failed->axes == GRIPPER_AXIS && failed->pulse[4] == 1500U);
+    assert(tx_aborts == 1U);
 
     tc_delay_ms = 0U;
     const unsigned before_middle = frame_count;
+    rc.gripper = FXI6X_LOW;
     gear(ROBOT_SWITCH_MIDDLE);
     run(170U, true);
     assert(RobotControl_Get(tick).mode == ROBOT_ARM);
-    assert(frame_count == before_middle + 3U);
-    assert(stop_set(before_middle, frame_count) == LOWER_AXES);
-
-    const unsigned reentry = frame_count;
-    sticks(0, 0, -FULL_STICK);
-    gear(ROBOT_SWITCH_DOWN);
-    run(260U, true);
-    assert(stop_set(reentry, reentry + 2U) == MIDDLE_AXES);
-    assert(count_kind(reentry, QUERY) == 9U);
-    const Frame *first = expect_initial_step(reentry, AXIS(5), sent->pulse, 0U);
-    assert(first == &frames[reentry + 11U]);
-    check_first_move_time(first, frames[reentry + 10U].rx_end_ms);
+    assert(stop_set(before_middle, frame_count) == LOWER_ARMS);
+    assert(count_kind(before_middle, QUERY) == 0U);
+    const Frame *first = expect_gripper_move(before_middle, gripper_down_p(), ROBOT_ARM);
+    assert(first == &frames[before_middle + 2U] && frame_count == before_middle + 3U);
+    check_first_move_time(first, frames[before_middle + 1U].tc_ms + SERVO_REPLY_TIMEOUT_MS);
+    assert(gripper_notifications == 3U);
 }
 
 static void test_tick_wrap(void)
 {
     tick = UINT32_MAX - 277U;
     boot_gear(ROBOT_SWITCH_MIDDLE);
-    sticks(-FULL_STICK, 0, 0);
+    sticks(-FULL_STICK, 0);
     run(190U, true);
     assert(frame_count >= 4U && frames[0].start_ms > UINT32_MAX - 100U && last_move(3U)->start_ms < 150U);
     expect_center_step(0U, AXIS(3), 0U);
@@ -1240,8 +1373,12 @@ int main(int argc, char **argv)
         void (*run)(void);
     } cases[] = {
         {"continuous", test_continuous}, {"direct_entry", test_direct_entry}, {"cadence", test_cadence},
-        {"limits", test_limits}, {"gripper", test_gripper}, {"gripper_outside", test_gripper_outside},
-        {"gripper_disabled", test_gripper_disabled}, {"switch_success", test_switch_success},
+        {"limits", test_limits}, {"gripper", test_gripper}, {"gripper_read_limits", test_gripper_read_limits},
+        {"gripper_across_gears", test_gripper_across_gears},
+        {"gripper_notifications", test_gripper_notifications},
+        {"gripper_same_target", test_gripper_same_target},
+        {"gripper_prefirst_fault", test_gripper_prefirst_fault},
+        {"switch_success", test_switch_success},
         {"switch_fallback", test_switch_fallback}, {"scan_deadline", test_scan_deadline},
         {"all_missing", test_all_missing},
         {"fallback_history", test_fallback_history},
